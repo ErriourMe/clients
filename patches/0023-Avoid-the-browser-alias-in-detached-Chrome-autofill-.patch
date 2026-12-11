@@ -1,0 +1,73 @@
+From 7f16b9da2fb44766926f3c6fb29df6ffbd1220a8 Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 22:00:43 +0300
+Subject: [PATCH] Avoid the browser alias in detached Chrome autofill contexts
+
+---
+ apps/browser/src/autofill/utils/index.spec.ts | 29 +++++++++++++++++++
+ apps/browser/src/autofill/utils/index.ts      | 10 +++++--
+ 2 files changed, 36 insertions(+), 3 deletions(-)
+
+diff --git a/apps/browser/src/autofill/utils/index.spec.ts b/apps/browser/src/autofill/utils/index.spec.ts
+index 6a53672797..0ab54e3001 100644
+--- a/apps/browser/src/autofill/utils/index.spec.ts
++++ b/apps/browser/src/autofill/utils/index.spec.ts
+@@ -96,6 +96,35 @@ describe("sendExtensionMessage", () => {
+     await expect(sendExtensionMessage("bgCollectPageDetails")).resolves.toBeNull();
+   });
+ 
++  it("does not access the browser alias in an invalidated desktop Chrome context", async () => {
++    const env = jest.replaceProperty(process, "env", {
++      ...process.env,
++      ERRIOURWARDEN_DESKTOP_CHROME: "true",
++    });
++    const runtime = jest.replaceProperty(chrome, "runtime", { ...chrome.runtime, id: undefined });
++    const originalBrowser = Object.getOwnPropertyDescriptor(globalThis, "browser");
++    const browserRuntime = jest.fn(() => {
++      throw new Error("Extension context invalidated.");
++    });
++    Object.defineProperty(globalThis, "browser", {
++      configurable: true,
++      value: Object.defineProperty({}, "runtime", { get: browserRuntime }),
++    });
++
++    try {
++      await expect(sendExtensionMessage("bgCollectPageDetails")).resolves.toBeNull();
++      expect(browserRuntime).not.toHaveBeenCalled();
++    } finally {
++      if (originalBrowser) {
++        Object.defineProperty(globalThis, "browser", originalBrowser);
++      } else {
++        Reflect.deleteProperty(globalThis, "browser");
++      }
++      runtime.restore();
++      env.restore();
++    }
++  });
++
+   it("propagates unexpected message errors", async () => {
+     const error = new Error("Unexpected send failure");
+     jest.spyOn(chrome.runtime, "sendMessage").mockImplementationOnce(() => {
+diff --git a/apps/browser/src/autofill/utils/index.ts b/apps/browser/src/autofill/utils/index.ts
+index 37caaf5500..040b032af8 100644
+--- a/apps/browser/src/autofill/utils/index.ts
++++ b/apps/browser/src/autofill/utils/index.ts
+@@ -126,11 +126,15 @@ export async function sendExtensionMessage(
+ ): Promise<any> {
+   const message = { command, ...options };
+   try {
+-    if (typeof browser !== "undefined" && browser.runtime?.sendMessage) {
++    const desktopChrome = process.env.ERRIOURWARDEN_DESKTOP_CHROME === "true";
++    const runtime = globalThis.chrome?.runtime;
++    // In Chromium, the browser alias can still exist after the injected context loses its ID.
++    if (desktopChrome && !runtime?.id) {
++      return null;
++    }
++    if (!desktopChrome && typeof browser !== "undefined" && browser.runtime?.sendMessage) {
+       return await browser.runtime.sendMessage(message);
+     }
+-
+-    const runtime = globalThis.chrome?.runtime;
+     if (!runtime?.sendMessage) {
+       return null;
+     }
