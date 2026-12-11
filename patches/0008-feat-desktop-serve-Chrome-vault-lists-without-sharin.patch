@@ -1,0 +1,220 @@
+From 7f5b424b94ee95d9ac192482a158be0ddd78f9ca Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 18:58:32 +0300
+Subject: [PATCH] feat(desktop): serve Chrome vault lists without sharing vault
+ keys
+
+---
+ apps/desktop/src/models/chrome-companion.ts   | 61 ++++++++++++++++---
+ .../services/chrome-companion.service.spec.ts | 44 +++++++++++++
+ .../src/services/chrome-companion.service.ts  | 38 ++++++++++++
+ 3 files changed, 134 insertions(+), 9 deletions(-)
+
+diff --git a/apps/desktop/src/models/chrome-companion.ts b/apps/desktop/src/models/chrome-companion.ts
+index 0f9689e0e2..6da4798e3f 100644
+--- a/apps/desktop/src/models/chrome-companion.ts
++++ b/apps/desktop/src/models/chrome-companion.ts
+@@ -1,11 +1,32 @@
++import type { CipherType } from "@bitwarden/common/vault/enums";
++
+ export const chromeCompanionRequestType = "erriourwarden-chrome-v1";
+ 
+ type Search = { action: "search"; url: string; query: string };
+ type Get = { action: "fill" | "copyPassword" | "copyTotp"; url: string; id: string };
+-export type ChromeCompanionRequest = Search | Get;
++type List = {
++  action: "list";
++  scope: "active" | "archive" | "trash";
++  query: string;
++  offset: number;
++};
++
++export type ChromeCompanionRequest = Search | Get | List | { action: "status" };
++
++export type ChromeVaultListItem = {
++  id: string;
++  name: string;
++  type: CipherType;
++  folderId?: string;
++  organizationId?: string;
++  collectionIds: string[];
++  favorite: boolean;
++};
+ 
+ export type ChromeCompanionResponse =
+   | { status: "locked" | "unavailable" | "denied" }
++  | { status: "ok"; unlocked: true }
++  | { status: "ok"; entries: ChromeVaultListItem[]; nextOffset: number | null }
+   | {
+       status: "ok";
+       items: {
+@@ -21,14 +42,36 @@ export type ChromeCompanionResponse =
+   | { status: "ok"; value: string; username: string };
+ 
+ export function parseChromeCompanionRequest(value: unknown): ChromeCompanionRequest | undefined {
+-  if (
+-    !value ||
+-    typeof value !== "object" ||
+-    !("url" in value) ||
+-    typeof value.url !== "string" ||
+-    value.url.length > 8192 ||
+-    !("action" in value)
+-  ) {
++  if (!value || typeof value !== "object" || !("action" in value)) {
++    return;
++  }
++
++  if (value.action === "status") {
++    return { action: "status" };
++  }
++
++  if (value.action === "list") {
++    if (
++      !("scope" in value) ||
++      (value.scope !== "active" && value.scope !== "archive" && value.scope !== "trash") ||
++      !("query" in value) ||
++      typeof value.query !== "string" ||
++      !("offset" in value) ||
++      typeof value.offset !== "number" ||
++      !Number.isSafeInteger(value.offset) ||
++      value.offset < 0
++    ) {
++      return;
++    }
++    return {
++      action: "list",
++      scope: value.scope,
++      query: value.query.slice(0, 256).trim(),
++      offset: value.offset,
++    };
++  }
++
++  if (!("url" in value) || typeof value.url !== "string" || value.url.length > 8192) {
+     return;
+   }
+ 
+diff --git a/apps/desktop/src/services/chrome-companion.service.spec.ts b/apps/desktop/src/services/chrome-companion.service.spec.ts
+index ebbac45f3f..90a03a77a9 100644
+--- a/apps/desktop/src/services/chrome-companion.service.spec.ts
++++ b/apps/desktop/src/services/chrome-companion.service.spec.ts
+@@ -56,6 +56,50 @@ describe("ChromeCompanionService", () => {
+     service = TestBed.inject(ChromeCompanionService);
+   });
+ 
++  it("returns session status without loading the vault", async () => {
++    await expect(service["handle"]({ action: "status" })).resolves.toEqual({
++      status: "ok",
++      unlocked: true,
++    });
++    expect(cipherService.cipherListViews$).not.toHaveBeenCalled();
++  });
++
++  it("returns only display fields for the requested vault scope", async () => {
++    const note = Object.assign(new CipherView(), {
++      id: "ce4e98e1-b664-4981-9af7-30d369f053bf",
++      type: CipherType.SecureNote,
++      name: "Archived note",
++      archivedDate: new Date(),
++      notes: "secret note body",
++    });
++    cipherService.cipherListViews$.mockReturnValue(of([cipher, note]));
++
++    await expect(
++      service["handle"]({ action: "list", scope: "archive", query: "NotE", offset: 0 }),
++    ).resolves.toEqual({
++      status: "ok",
++      entries: [
++        {
++          id: note.id,
++          name: note.name,
++          type: CipherType.SecureNote,
++          collectionIds: [],
++          favorite: false,
++        },
++      ],
++      nextOffset: null,
++    });
++    expect(cipherService.getAllDecrypted).not.toHaveBeenCalled();
++  });
++
++  it("does not list metadata for a locked vault", async () => {
++    authService.getAuthStatus.mockResolvedValue(AuthenticationStatus.Locked);
++    await expect(
++      service["handle"]({ action: "list", scope: "active", query: "", offset: 0 }),
++    ).resolves.toEqual({ status: "locked" });
++    expect(cipherService.cipherListViews$).not.toHaveBeenCalled();
++  });
++
+   it("lists matching login metadata without password or TOTP seed", async () => {
+     await expect(service["handle"]({ action: "search", url, query: "" })).resolves.toEqual({
+       status: "ok",
+diff --git a/apps/desktop/src/services/chrome-companion.service.ts b/apps/desktop/src/services/chrome-companion.service.ts
+index 427ffec089..77fe759a17 100644
+--- a/apps/desktop/src/services/chrome-companion.service.ts
++++ b/apps/desktop/src/services/chrome-companion.service.ts
+@@ -12,13 +12,17 @@ import { CipherService } from "@bitwarden/common/vault/abstractions/cipher.servi
+ import { TotpService } from "@bitwarden/common/vault/abstractions/totp.service";
+ import { CipherRepromptType, CipherType } from "@bitwarden/common/vault/enums";
+ import { CipherView } from "@bitwarden/common/vault/models/view/cipher.view";
++import { CipherViewLikeUtils } from "@bitwarden/common/vault/utils/cipher-view-like-utils";
+ 
+ import {
+   ChromeCompanionRequest,
+   ChromeCompanionResponse,
++  ChromeVaultListItem,
+   parseChromeCompanionRequest,
+ } from "../models/chrome-companion";
+ 
++const vaultListPageSize = 50;
++
+ @Injectable({ providedIn: "root" })
+ export class ChromeCompanionService {
+   private readonly accountService = inject(AccountService);
+@@ -78,6 +82,10 @@ export class ChromeCompanionService {
+     request: ChromeCompanionRequest,
+   ): Promise<ChromeCompanionResponse> {
+     switch (request.action) {
++      case "status":
++        return { status: "ok", unlocked: true };
++      case "list":
++        return this.list(userId, request);
+       case "search": {
+         const matches = await this.cipherService.getAllDecryptedForUrl(request.url, userId);
+         const query = request.query.toLocaleLowerCase();
+@@ -155,6 +163,36 @@ export class ChromeCompanionService {
+     }
+   }
+ 
++  private async list(
++    userId: UserId,
++    { scope, query, offset }: Extract<ChromeCompanionRequest, { action: "list" }>,
++  ): Promise<ChromeCompanionResponse> {
++    const views = await firstValueFrom(this.cipherService.cipherListViews$(userId));
++    const needle = query.toLocaleLowerCase();
++    const matching = (views ?? [])
++      .filter((cipher) => {
++        if (CipherViewLikeUtils.decryptionFailure(cipher) || !CipherViewLikeUtils.getId(cipher)) {
++          return false;
++        }
++        const deleted = CipherViewLikeUtils.isDeleted(cipher);
++        const archived = CipherViewLikeUtils.isArchived(cipher);
++        const cipherScope = deleted ? "trash" : archived ? "archive" : "active";
++        return cipherScope === scope && cipher.name.toLocaleLowerCase().includes(needle);
++      })
++      .sort((a, b) => a.name.localeCompare(b.name) || String(a.id).localeCompare(String(b.id)));
++    const nextOffset = offset + vaultListPageSize;
++    const entries = matching.slice(offset, nextOffset).map((cipher): ChromeVaultListItem => ({
++      id: String(cipher.id),
++      name: cipher.name,
++      type: CipherViewLikeUtils.getType(cipher),
++      folderId: cipher.folderId ? String(cipher.folderId) : undefined,
++      organizationId: cipher.organizationId ? String(cipher.organizationId) : undefined,
++      collectionIds: (cipher.collectionIds ?? []).map(String),
++      favorite: cipher.favorite,
++    }));
++    return { status: "ok", entries, nextOffset: nextOffset < matching.length ? nextOffset : null };
++  }
++
+   private async copy(userId: UserId, value: string): Promise<ChromeCompanionResponse> {
+     if ((await this.unlockedAccount()) !== userId) {
+       return { status: "locked" };
