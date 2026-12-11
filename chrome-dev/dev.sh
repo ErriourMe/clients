@@ -50,20 +50,30 @@ if [[ ! -x $proxy ]]; then
 fi
 
 host=local.erriourwarden.chrome
-manifest_dir=${XDG_CONFIG_HOME:-$HOME/.config}/google-chrome/NativeMessagingHosts
-mkdir -p -- "$manifest_dir"
-manifest_tmp=$(mktemp "$manifest_dir/$host.XXXXXX")
+config_dir=${XDG_CONFIG_HOME:-$HOME/.config}
+manifest_paths=("$config_dir/google-chrome/NativeMessagingHosts")
+if [[ -d $config_dir/net.imput.helium ]]; then
+  manifest_paths+=("$config_dir/net.imput.helium/NativeMessagingHosts")
+fi
+
 connection_tmp=$(mktemp "$extension_dir/connection.XXXXXX")
-trap 'rm -f -- "$manifest_tmp" "$connection_tmp"' EXIT
-jq -n --arg name "$host" --arg proxy "$proxy" --arg origin "chrome-extension://$extension_id/" \
-  '{name: $name, description: "ErriourWarden Chrome dev connection", path: $proxy,
-    type: "stdio", allowed_origins: [$origin]}' > "$manifest_tmp"
+manifest_tmp=
+trap 'rm -f -- "$connection_tmp" "${manifest_tmp:-}"' EXIT
+
+for manifest_dir in "${manifest_paths[@]}"; do
+  mkdir -p -- "$manifest_dir"
+  manifest_tmp=$(mktemp "$manifest_dir/$host.XXXXXX")
+  jq -n --arg name "$host" --arg proxy "$proxy" --arg origin "chrome-extension://$extension_id/" \
+    '{name: $name, description: "ErriourWarden Chrome dev connection", path: $proxy,
+      type: "stdio", allowed_origins: [$origin]}' > "$manifest_tmp"
+  mv -f -- "$manifest_tmp" "$manifest_dir/$host.json"
+  manifest_tmp=
+done
 
 export ERRIOURWARDEN_CHROME_EXTENSION_ID=$extension_id
 ERRIOURWARDEN_CHROME_TOKEN=$(openssl rand -hex 32)
 export ERRIOURWARDEN_CHROME_TOKEN
 printf 'export const token = "%s";\n' "$ERRIOURWARDEN_CHROME_TOKEN" > "$connection_tmp"
-mv -f -- "$manifest_tmp" "$manifest_dir/$host.json"
 mv -f -- "$connection_tmp" "$extension_dir/connection.js"
 trap - EXIT
 exec "$desktop"
