@@ -1,4 +1,4 @@
-From 6e6562aaf69a2b40a8a6981eed5f9d34b740aaaf Mon Sep 17 00:00:00 2001
+From 999c6e0c9ea3753bd247ba4fe85c139e44fce8dc Mon Sep 17 00:00:00 2001
 From: ErriourMe <erriour.me@gmail.com>
 Date: Fri, 11 Dec 2026 21:32:04 +0300
 Subject: [PATCH] Reuse existing Chrome Passkeys script registrations
@@ -10,7 +10,7 @@ Subject: [PATCH] Reuse existing Chrome Passkeys script registrations
  3 files changed, 58 insertions(+), 19 deletions(-)
 
 diff --git a/apps/browser/src/autofill/fido2/background/fido2.background.spec.ts b/apps/browser/src/autofill/fido2/background/fido2.background.spec.ts
-index 1ec1cdfdde..12548958be 100644
+index 1ec1cdfdde..9ac2f3ff50 100644
 --- a/apps/browser/src/autofill/fido2/background/fido2.background.spec.ts
 +++ b/apps/browser/src/autofill/fido2/background/fido2.background.spec.ts
 @@ -172,6 +172,7 @@ describe("Fido2Background", () => {
@@ -29,7 +29,9 @@ index 1ec1cdfdde..12548958be 100644
 +        isManifestVersionSpy.mockImplementation((manifestVersion) => manifestVersion === 3);
 +        jest
 +          .mocked(BrowserApi.getRegisteredContentScriptsMv3)
-+          .mockResolvedValue([{ id: Fido2ContentScriptId.PageScript }]);
++          .mockResolvedValue([
++            { id: Fido2ContentScriptId.PageScript, js: [Fido2ContentScript.PageScript] },
++          ]);
 +
 +        enablePasskeysMock$.next(true);
 +        await flushPromises();
@@ -42,12 +44,10 @@ index 1ec1cdfdde..12548958be 100644
        it("unregisters the page-script.js and content-script.js content scripts when the enablePasskeys setting is set to `false`", async () => {
          isManifestVersionSpy.mockImplementation((manifestVersion) => manifestVersion === 3);
  
-+        jest
-+          .mocked(BrowserApi.getRegisteredContentScriptsMv3)
-+          .mockResolvedValue([
-+            { id: Fido2ContentScriptId.PageScript },
-+            { id: Fido2ContentScriptId.ContentScript },
-+          ]);
++        jest.mocked(BrowserApi.getRegisteredContentScriptsMv3).mockResolvedValue([
++          { id: Fido2ContentScriptId.PageScript, js: [Fido2ContentScript.PageScript] },
++          { id: Fido2ContentScriptId.ContentScript, js: [Fido2ContentScript.ContentScript] },
++        ]);
 +
          enablePasskeysMock$.next(false);
          await flushPromises();
