@@ -1,0 +1,105 @@
+From 6d65e1e5d81e81edaba46d7b7607b7cb3d1f0412 Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 21:51:20 +0300
+Subject: [PATCH] Handle invalidated Chrome contexts in autofill messaging
+
+---
+ apps/browser/src/autofill/utils/index.spec.ts | 34 +++++++++++++++++
+ apps/browser/src/autofill/utils/index.ts      | 37 +++++++++++--------
+ 2 files changed, 56 insertions(+), 15 deletions(-)
+
+diff --git a/apps/browser/src/autofill/utils/index.spec.ts b/apps/browser/src/autofill/utils/index.spec.ts
+index 68829941ba..3b6f925d58 100644
+--- a/apps/browser/src/autofill/utils/index.spec.ts
++++ b/apps/browser/src/autofill/utils/index.spec.ts
+@@ -62,6 +62,40 @@ describe("sendExtensionMessage", () => {
+     const response = await extensionMessagePromise;
+     expect(response).toEqual("sendMessageResponse");
+   });
++
++  it("resolves without a response when the runtime has been removed", async () => {
++    const runtime = jest.replaceProperty(chrome, "runtime", undefined);
++    try {
++      await expect(sendExtensionMessage("bgCollectPageDetails")).resolves.toBeNull();
++    } finally {
++      runtime.restore();
++    }
++  });
++
++  it("resolves without a response when the context is invalidated during the send", async () => {
++    jest.spyOn(chrome.runtime, "sendMessage").mockImplementationOnce(() => {
++      throw new Error("Extension context invalidated.");
++    });
++
++    await expect(sendExtensionMessage("bgCollectPageDetails")).resolves.toBeNull();
++  });
++
++  it("handles Chromium returning a rejected promise while using a callback", async () => {
++    jest
++      .spyOn(chrome.runtime, "sendMessage")
++      .mockImplementationOnce(() => Promise.reject(new Error("Extension context invalidated.")));
++
++    await expect(sendExtensionMessage("bgCollectPageDetails")).resolves.toBeNull();
++  });
++
++  it("propagates unexpected message errors", async () => {
++    const error = new Error("Unexpected send failure");
++    jest.spyOn(chrome.runtime, "sendMessage").mockImplementationOnce(() => {
++      throw error;
++    });
++
++    await expect(sendExtensionMessage("bgCollectPageDetails")).rejects.toBe(error);
++  });
+ });
+ 
+ describe("setElementStyles", () => {
+diff --git a/apps/browser/src/autofill/utils/index.ts b/apps/browser/src/autofill/utils/index.ts
+index e4c1944792..a857cbadae 100644
+--- a/apps/browser/src/autofill/utils/index.ts
++++ b/apps/browser/src/autofill/utils/index.ts
+@@ -124,23 +124,30 @@ export async function sendExtensionMessage(
+   command: string,
+   options: Record<string, any> = {},
+ ): Promise<any> {
+-  if (
+-    typeof browser !== "undefined" &&
+-    typeof browser.runtime !== "undefined" &&
+-    typeof browser.runtime.sendMessage !== "undefined"
+-  ) {
+-    return browser.runtime.sendMessage({ command, ...options });
+-  }
++  const message = { command, ...options };
++  try {
++    if (typeof browser !== "undefined" && browser.runtime?.sendMessage) {
++      return await browser.runtime.sendMessage(message);
++    }
+ 
+-  return new Promise((resolve) =>
+-    chrome.runtime.sendMessage(Object.assign({ command }, options), (response) => {
+-      if (chrome.runtime.lastError) {
+-        resolve(null);
+-      }
++    const runtime = globalThis.chrome?.runtime;
++    if (!runtime?.sendMessage) {
++      return null;
++    }
+ 
+-      resolve(response);
+-    }),
+-  );
++    return await new Promise((resolve, reject) => {
++      const result = runtime.sendMessage(message, (response) => {
++        resolve(globalThis.chrome?.runtime?.lastError ? null : response);
++      });
++      // Some Chromium builds also return a promise while using a callback.
++      void Promise.resolve(result).catch(reject);
++    });
++  } catch (error) {
++    if (error instanceof Error && error.message === "Extension context invalidated.") {
++      return null;
++    }
++    throw error;
++  }
+ }
+ 
+ /**
