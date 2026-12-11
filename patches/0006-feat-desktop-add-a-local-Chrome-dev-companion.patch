@@ -1,0 +1,1208 @@
+From 0f3a993cacafe41adae08fa84e12c72cb76108a2 Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 18:33:02 +0300
+Subject: [PATCH] feat(desktop): add a local Chrome dev companion
+
+---
+ apps/desktop/chrome-companion/README.md       |  30 ++++
+ apps/desktop/chrome-companion/browser-api.js  | 124 +++++++++++++
+ apps/desktop/chrome-companion/dev.sh          |  50 ++++++
+ apps/desktop/chrome-companion/manifest.json   |  11 ++
+ apps/desktop/chrome-companion/popup.css       |  66 +++++++
+ apps/desktop/chrome-companion/popup.html      |  18 ++
+ apps/desktop/chrome-companion/popup.js        | 159 +++++++++++++++++
+ .../src/main/native-messaging.main.spec.ts    |  66 ++++++-
+ .../desktop/src/main/native-messaging.main.ts |  89 +++++++++-
+ apps/desktop/src/models/chrome-companion.ts   |  52 ++++++
+ apps/desktop/src/platform/preload.ts          |  13 ++
+ .../services/chrome-companion.service.spec.ts | 118 +++++++++++++
+ .../src/services/chrome-companion.service.ts  | 165 ++++++++++++++++++
+ .../src/services/native-messaging.service.ts  |   7 +-
+ 14 files changed, 964 insertions(+), 4 deletions(-)
+ create mode 100644 apps/desktop/chrome-companion/README.md
+ create mode 100644 apps/desktop/chrome-companion/browser-api.js
+ create mode 100755 apps/desktop/chrome-companion/dev.sh
+ create mode 100644 apps/desktop/chrome-companion/manifest.json
+ create mode 100644 apps/desktop/chrome-companion/popup.css
+ create mode 100644 apps/desktop/chrome-companion/popup.html
+ create mode 100644 apps/desktop/chrome-companion/popup.js
+ create mode 100644 apps/desktop/src/models/chrome-companion.ts
+ create mode 100644 apps/desktop/src/services/chrome-companion.service.spec.ts
+ create mode 100644 apps/desktop/src/services/chrome-companion.service.ts
+
+diff --git a/apps/desktop/chrome-companion/README.md b/apps/desktop/chrome-companion/README.md
+new file mode 100644
+index 0000000000..14838d5f6c
+--- /dev/null
++++ b/apps/desktop/chrome-companion/README.md
+@@ -0,0 +1,30 @@
++# ErriourWarden для Chrome
++
++Dev-расширение для Linux. Оно показывает логины текущего сайта, ищет по всем
++логинам, заполняет форму по клику и копирует пароли и одноразовые коды.
++Использует активный аккаунт настольного приложения. Отдельный вход в браузере
++не требуется. После блокировки приложения запросы к хранилищу отклоняются.
++
++1. Соберите настольный клиент с патчем 0006 через `patches/build-linux.sh`.
++2. В дереве сборки выполните
++   `apps/desktop/chrome-companion/dev.sh prepare ../erriourwarden-chrome-dev`.
++3. Откройте `chrome://extensions`, включите «Режим разработчика», нажмите
++   «Загрузить распакованное расширение» и выберите напечатанную папку.
++4. Скопируйте идентификатор расширения с карточки и полностью завершите
++   настольный клиент, включая его процесс в трее.
++5. Из дерева сборки выполните команду, подставив идентификатор с карточки.
++
++   ```sh
++   apps/desktop/chrome-companion/dev.sh launch \
++     ../erriourwarden-chrome-dev ID_ИЗ_CHROME apps/desktop/dist/linux-unpacked/bitwarden
++   ```
++
++6. Разблокируйте настольный клиент и откройте расширение на сайте с формой входа.
++
++Для следующих запусков используйте ту же команду `launch`. Она создаёт новый ключ
++соединения и регистрирует Chrome Native Messaging host для указанного расширения.
++Системные требования для скрипта — Bash, jq и OpenSSL.
++
++Эта версия поддерживает обычные формы входа в основной странице. Записи с запросом
++мастер-пароля доступны через настольный клиент. Редактирование, Passkeys и Send в
++этой версии расширения пока отсутствуют.
+diff --git a/apps/desktop/chrome-companion/browser-api.js b/apps/desktop/chrome-companion/browser-api.js
+new file mode 100644
+index 0000000000..85a3a53693
+--- /dev/null
++++ b/apps/desktop/chrome-companion/browser-api.js
+@@ -0,0 +1,124 @@
++export const BrowserApi = {
++  async activeTab() {
++    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
++    return tab;
++  },
++
++  connect(token) {
++    let port;
++    let queue = Promise.resolve();
++    return (request) => {
++      const result = queue.then(() => {
++        if (!port) {
++          const connection = chrome.runtime.connectNative("local.erriourwarden.chrome");
++          connection.onDisconnect.addListener(() => {
++            void chrome.runtime.lastError;
++            if (port === connection) {
++              port = undefined;
++            }
++          });
++          port = connection;
++        }
++        return exchange(port, token, request, () => {
++          port = undefined;
++        });
++      });
++      queue = result.catch(() => {});
++      return result;
++    };
++  },
++
++  async fill(tab, username, password) {
++    const [result] = await chrome.scripting.executeScript({
++      target: { tabId: tab.id },
++      func: fillLogin,
++      args: [tab.url, username, password],
++    });
++    return result?.result === true;
++  },
++};
++
++function exchange(port, token, request, reset) {
++  const type = "erriourwarden-chrome-v1";
++  return new Promise((resolve) => {
++    const unavailable = { status: "unavailable" };
++    const cleanup = () => {
++      clearTimeout(timeout);
++      port.onMessage.removeListener(onMessage);
++      port.onDisconnect.removeListener(onDisconnect);
++    };
++    const onMessage = (message) => {
++      if (message?.type === type) {
++        cleanup();
++        resolve(message.response);
++      }
++    };
++    const onDisconnect = () => {
++      cleanup();
++      resolve(unavailable);
++    };
++    const timeout = setTimeout(() => {
++      onDisconnect();
++      port.disconnect();
++      reset();
++    }, 4000);
++
++    port.onMessage.addListener(onMessage);
++    port.onDisconnect.addListener(onDisconnect);
++    try {
++      port.postMessage({ type, token, request });
++    } catch {
++      reset();
++      onDisconnect();
++    }
++  });
++}
++
++function fillLogin(expectedUrl, username, password) {
++  if (location.href !== expectedUrl) {
++    return false;
++  }
++
++  const editable = (field) =>
++    !field.disabled && !field.readOnly && field.getClientRects().length > 0;
++  const passwords = Array.from(document.querySelectorAll('input[type="password"]')).filter(
++    editable,
++  );
++  const currentPasswords = passwords.filter(
++    (field) => field.autocomplete.toLowerCase() === "current-password",
++  );
++  const candidates =
++    currentPasswords.length > 0
++      ? currentPasswords
++      : passwords.filter((field) => field.autocomplete.toLowerCase() !== "new-password");
++  if (candidates.length !== 1) {
++    return false;
++  }
++
++  const passwordField = candidates[0];
++  const usernameSelector =
++    'input[autocomplete~="username"], input[type="email"], input[type="text"], input:not([type])';
++  const fields = passwordField.form
++    ? Array.from(passwordField.form.elements)
++    : Array.from(document.querySelectorAll(usernameSelector));
++  const names = fields.filter((field) => field.matches(usernameSelector) && editable(field));
++  const explicitNames = names.filter((field) =>
++    field.autocomplete.toLowerCase().split(" ").includes("username"),
++  );
++  const usernameField =
++    explicitNames.length === 1 ? explicitNames[0] : names.length === 1 ? names[0] : undefined;
++
++  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
++  if (username && usernameField) {
++    setValue.call(usernameField, username);
++    usernameField.dispatchEvent(new Event("input", { bubbles: true }));
++    usernameField.dispatchEvent(new Event("change", { bubbles: true }));
++  }
++  if (location.href !== expectedUrl || !passwordField.isConnected) {
++    return false;
++  }
++  setValue.call(passwordField, password);
++  passwordField.dispatchEvent(new Event("input", { bubbles: true }));
++  passwordField.dispatchEvent(new Event("change", { bubbles: true }));
++  return true;
++}
+diff --git a/apps/desktop/chrome-companion/dev.sh b/apps/desktop/chrome-companion/dev.sh
+new file mode 100755
+index 0000000000..b174836b0d
+--- /dev/null
++++ b/apps/desktop/chrome-companion/dev.sh
+@@ -0,0 +1,50 @@
++#!/usr/bin/env bash
++set -euo pipefail
++umask 077
++
++source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
++usage() {
++  printf '%s\n' "Usage: $0 prepare <new-extension-directory>" \
++    "       $0 launch <extension-directory> <chrome-extension-id> <desktop-executable>" >&2
++  exit 2
++}
++
++case "${1:-}" in
++  prepare)
++    [[ $# == 2 ]] || usage
++    mkdir -- "$2"
++    cp -- "$source_dir"/{manifest.json,popup.html,popup.css,popup.js,browser-api.js} "$2"
++    printf 'Chrome → Load unpacked → %s\n' "$(realpath -- "$2")"
++    ;;
++  launch)
++    [[ $# == 4 && $3 =~ ^[a-p]{32}$ ]] || usage
++    [[ -f $2/manifest.json && -x $4 ]] || usage
++    extension_dir=$(realpath -- "$2")
++    desktop=$(realpath -- "$4")
++    proxy=$(dirname -- "$desktop")/desktop_proxy
++    if [[ ! -x $proxy ]]; then
++      printf 'Native messaging proxy not found at %s\n' "$proxy" >&2
++      exit 1
++    fi
++
++    host=local.erriourwarden.chrome
++    manifest_dir=${XDG_CONFIG_HOME:-$HOME/.config}/google-chrome/NativeMessagingHosts
++    mkdir -p -- "$manifest_dir"
++    manifest_tmp=$(mktemp "$manifest_dir/$host.XXXXXX")
++    connection_tmp=$(mktemp "$extension_dir/connection.XXXXXX")
++    trap 'rm -f -- "$manifest_tmp" "$connection_tmp"' EXIT
++    jq -n --arg name "$host" --arg proxy "$proxy" --arg origin "chrome-extension://$3/" \
++      '{name: $name, description: "ErriourWarden Chrome dev connection", path: $proxy,
++        type: "stdio", allowed_origins: [$origin]}' > "$manifest_tmp"
++
++    export ERRIOURWARDEN_CHROME_EXTENSION_ID=$3
++    ERRIOURWARDEN_CHROME_TOKEN=$(openssl rand -hex 32)
++    export ERRIOURWARDEN_CHROME_TOKEN
++    printf 'export const token = "%s";\n' "$ERRIOURWARDEN_CHROME_TOKEN" > "$connection_tmp"
++    mv -f -- "$manifest_tmp" "$manifest_dir/$host.json"
++    mv -f -- "$connection_tmp" "$extension_dir/connection.js"
++    trap - EXIT
++    exec "$desktop"
++    ;;
++  *) usage ;;
++esac
+diff --git a/apps/desktop/chrome-companion/manifest.json b/apps/desktop/chrome-companion/manifest.json
+new file mode 100644
+index 0000000000..3c77c05ef4
+--- /dev/null
++++ b/apps/desktop/chrome-companion/manifest.json
+@@ -0,0 +1,11 @@
++{
++  "manifest_version": 3,
++  "name": "ErriourWarden",
++  "description": "Use the vault unlocked in the ErriourWarden desktop app.",
++  "version": "0.1.0",
++  "permissions": ["activeTab", "scripting", "nativeMessaging"],
++  "action": {
++    "default_title": "ErriourWarden",
++    "default_popup": "popup.html"
++  }
++}
+diff --git a/apps/desktop/chrome-companion/popup.css b/apps/desktop/chrome-companion/popup.css
+new file mode 100644
+index 0000000000..22352beaac
+--- /dev/null
++++ b/apps/desktop/chrome-companion/popup.css
+@@ -0,0 +1,66 @@
++:root {
++  color-scheme: light dark;
++  font:
++    14px system-ui,
++    sans-serif;
++}
++
++body {
++  width: 360px;
++  margin: 0;
++  background: Canvas;
++  color: CanvasText;
++}
++
++header,
++li,
++#status {
++  padding: 12px 16px;
++}
++
++#status {
++  margin: 0;
++}
++
++#status:empty {
++  display: none;
++}
++
++header,
++li {
++  border-bottom: 1px solid color-mix(in srgb, CanvasText 18%, Canvas);
++}
++
++input,
++button {
++  font: inherit;
++}
++
++input {
++  box-sizing: border-box;
++  width: 100%;
++  margin-top: 6px;
++  padding: 6px 8px;
++}
++
++ul {
++  list-style: none;
++  padding: 0;
++  margin: 0;
++}
++
++li > span {
++  display: block;
++  overflow-wrap: anywhere;
++}
++
++.actions {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 6px;
++  margin-top: 8px;
++}
++
++button {
++  padding: 4px 8px;
++}
+diff --git a/apps/desktop/chrome-companion/popup.html b/apps/desktop/chrome-companion/popup.html
+new file mode 100644
+index 0000000000..b6bbf49826
+--- /dev/null
++++ b/apps/desktop/chrome-companion/popup.html
+@@ -0,0 +1,18 @@
++<!doctype html>
++<html lang="ru">
++  <head>
++    <meta charset="utf-8" />
++    <meta name="viewport" content="width=device-width, initial-scale=1" />
++    <title>ErriourWarden</title>
++    <link rel="stylesheet" href="popup.css" />
++    <script type="module" src="popup.js"></script>
++  </head>
++  <body>
++    <header>
++      <label for="query">Поиск по логинам</label>
++      <input id="query" type="search" maxlength="256" placeholder="Название, логин или сайт" />
++    </header>
++    <p id="status" role="status"></p>
++    <ul id="items"></ul>
++  </body>
++</html>
+diff --git a/apps/desktop/chrome-companion/popup.js b/apps/desktop/chrome-companion/popup.js
+new file mode 100644
+index 0000000000..31bd6d9f99
+--- /dev/null
++++ b/apps/desktop/chrome-companion/popup.js
+@@ -0,0 +1,159 @@
++import { BrowserApi } from "./browser-api.js";
++
++const query = document.querySelector("#query");
++const status = document.querySelector("#status");
++const items = document.querySelector("#items");
++const messages = {
++  locked: "Разблокируйте хранилище в ErriourWarden.",
++  unavailable: "Нет связи с настольным клиентом.",
++  denied: "Настольный клиент отклонил запрос.",
++};
++
++let token;
++try {
++  ({ token } = await import("./connection.js"));
++} catch {
++  status.textContent = "Сначала подключите расширение к настольному клиенту.";
++  query.disabled = true;
++}
++
++if (token) {
++  const tab = await BrowserApi.activeTab();
++  if (!/^https?:\/\//.test(tab?.url ?? "")) {
++    status.textContent = "Откройте сайт в текущей вкладке.";
++    query.disabled = true;
++  } else {
++    start(tab, BrowserApi.connect(token));
++  }
++}
++
++function start(tab, send) {
++  let searchNumber = 0;
++  let timer;
++  let busy = false;
++  let searching = false;
++  let lastItems;
++
++  async function search() {
++    if (busy || searching) {
++      return;
++    }
++    searching = true;
++    const number = ++searchNumber;
++    const searchText = query.value.trim();
++    const response = await request({ action: "search", query: searchText });
++    searching = false;
++    if (number !== searchNumber || searchText !== query.value.trim() || busy) {
++      void search();
++      return;
++    }
++
++    if (response.status !== "ok") {
++      lastItems = undefined;
++      items.replaceChildren();
++      status.textContent = messages[response.status];
++      return;
++    }
++
++    const currentItems = JSON.stringify(response.items);
++    if (lastItems === currentItems) {
++      return;
++    }
++    lastItems = currentItems;
++    status.textContent = response.items.length ? "" : "Логины не найдены.";
++    items.replaceChildren(...response.items.map((item) => renderItem(item, perform)));
++  }
++
++  async function perform(action, id) {
++    if (busy) {
++      return;
++    }
++    busy = true;
++    try {
++      const activeTab = await BrowserApi.activeTab();
++      if (activeTab?.id !== tab.id || activeTab.url !== tab.url) {
++        status.textContent = "Вкладка изменилась. Откройте расширение заново.";
++        return;
++      }
++
++      const response = await request({ action, id });
++      if (response.status !== "ok") {
++        status.textContent = messages[response.status];
++        if (response.status === "locked") {
++          lastItems = undefined;
++          items.replaceChildren();
++        }
++        return;
++      }
++
++      if (action === "fill") {
++        const filled = await BrowserApi.fill(tab, response.username, response.value);
++        if (filled) {
++          window.close();
++        } else {
++          status.textContent = "Подходящая форма входа не найдена.";
++        }
++      } else {
++        status.textContent = "Скопировано.";
++      }
++    } catch {
++      status.textContent = "Не удалось выполнить действие.";
++    } finally {
++      busy = false;
++    }
++  }
++
++  async function request(action) {
++    try {
++      return (await send({ ...action, url: tab.url })) ?? { status: "unavailable" };
++    } catch {
++      return { status: "unavailable" };
++    }
++  }
++
++  query.addEventListener("input", () => {
++    clearTimeout(timer);
++    items.replaceChildren();
++    lastItems = undefined;
++    timer = setTimeout(search, 150);
++  });
++  setInterval(search, 2000);
++  void search();
++}
++
++function renderItem(item, perform) {
++  const row = document.createElement("li");
++  const title = document.createElement("strong");
++  title.textContent = item.name;
++  row.append(title);
++
++  if (item.username) {
++    const username = document.createElement("span");
++    username.textContent = item.username;
++    row.append(username);
++  }
++
++  const actions = document.createElement("div");
++  actions.className = "actions";
++  if (item.matches && item.hasPassword) {
++    actions.append(actionButton("Заполнить", () => perform("fill", item.id)));
++  }
++  if (item.hasPassword) {
++    actions.append(actionButton("Копировать пароль", () => perform("copyPassword", item.id)));
++  }
++  if (item.hasTotp) {
++    actions.append(actionButton("Копировать код", () => perform("copyTotp", item.id)));
++  }
++  if (actions.childElementCount) {
++    row.append(actions);
++  }
++  return row;
++}
++
++function actionButton(label, perform) {
++  const button = document.createElement("button");
++  button.type = "button";
++  button.textContent = label;
++  button.addEventListener("click", perform);
++  return button;
++}
+diff --git a/apps/desktop/src/main/native-messaging.main.spec.ts b/apps/desktop/src/main/native-messaging.main.spec.ts
+index 86ea6a130d..caa0933977 100644
+--- a/apps/desktop/src/main/native-messaging.main.spec.ts
++++ b/apps/desktop/src/main/native-messaging.main.spec.ts
+@@ -9,6 +9,8 @@ import { LogService } from "@bitwarden/common/platform/abstractions/log.service"
+ import { DesktopIpcPeerClientType } from "@bitwarden/common/platform/ipc";
+ import { ipc, windows_registry } from "@bitwarden/desktop-napi";
+ 
++import { chromeCompanionRequestType } from "../models/chrome-companion";
++
+ import { NativeMessagingMain } from "./native-messaging.main";
+ import { isWindowsStore } from "./platform-utils.main";
+ import { WindowMain } from "./window.main";
+@@ -36,6 +38,7 @@ describe("NativeMessagingMain", () => {
+ 
+   let sut: NativeMessagingMain;
+   let logService: MockProxy<LogService>;
++  let windowMain: MockProxy<WindowMain>;
+   let server: MockProxy<ipc.NativeIpcServer>;
+   let emit: (error: unknown, message: ipc.IpcMessage) => void;
+ 
+@@ -67,7 +70,8 @@ describe("NativeMessagingMain", () => {
+     });
+ 
+     logService = mock<LogService>();
+-    sut = new NativeMessagingMain(logService, mock<WindowMain>(), "userPath", "exe", "app");
++    windowMain = mock<WindowMain>();
++    sut = new NativeMessagingMain(logService, windowMain, "userPath", "exe", "app");
+     await sut.listen();
+   });
+ 
+@@ -119,6 +123,66 @@ describe("NativeMessagingMain", () => {
+     expect(relayed).toHaveBeenCalled();
+   });
+ 
++  describe("ErriourWarden Chrome requests", () => {
++    const extensionId = "a".repeat(32);
++    const token = "b".repeat(64);
++    const request = { action: "search", url: "https://example.test/", query: "" };
++    const send = jest.fn();
++    const originalEnv = process.env;
++    const originalPlatform = process.platform;
++
++    beforeEach(() => {
++      Object.defineProperty(windowMain, "win", { value: { webContents: { send } } });
++      Object.defineProperty(process, "platform", { value: "linux" });
++      process.env = {
++        ...originalEnv,
++        ERRIOURWARDEN_CHROME_EXTENSION_ID: extensionId,
++        ERRIOURWARDEN_CHROME_TOKEN: token,
++      };
++    });
++
++    afterEach(() => {
++      process.env = originalEnv;
++      Object.defineProperty(process, "platform", { value: originalPlatform });
++    });
++
++    it.each([
++      { clientExtension: "c".repeat(32), clientToken: token },
++      { clientExtension: extensionId, clientToken: "c".repeat(64) },
++    ])("rejects a request without valid pairing", ({ clientExtension, clientToken }) => {
++      connect({ clientType: DesktopIpcPeerClientType.Chrome, extensionId: clientExtension });
++      receive({ type: chromeCompanionRequestType, token: clientToken, request });
++
++      expect(send).not.toHaveBeenCalled();
++      expect(server.sendTo).toHaveBeenCalledWith(
++        clientId,
++        JSON.stringify({ type: chromeCompanionRequestType, response: { status: "denied" } }),
++      );
++    });
++
++    it("returns a reply only to the requesting client and does not log the request", () => {
++      connect({ clientType: DesktopIpcPeerClientType.Chrome, extensionId });
++      receive({ type: chromeCompanionRequestType, token, request });
++
++      expect(send).toHaveBeenCalledWith("chromeCompanion.request", expect.any(String), request);
++      expect(logService.debug).not.toHaveBeenCalled();
++      const [, requestId] = send.mock.calls[0];
++      const handler = jest
++        .mocked(ipcMain.on)
++        .mock.calls.find(([channel]) => channel === "chromeCompanion.reply")[1];
++      const response = { status: "locked" };
++
++      handler({ sender: {} }, requestId, response);
++      expect(server.sendTo).not.toHaveBeenCalled();
++      handler({ sender: windowMain.win.webContents }, requestId, response);
++      expect(server.sendTo).toHaveBeenCalledWith(
++        clientId,
++        JSON.stringify({ type: chromeCompanionRequestType, response }),
++      );
++      expect(server.send).not.toHaveBeenCalled();
++    });
++  });
++
+   it("lists connected clients", () => {
+     connect({ clientType: DesktopIpcPeerClientType.Chrome });
+     emit(null, { kind: ipc.IpcMessageType.Connected, clientId: 8 } as ipc.IpcMessage);
+diff --git a/apps/desktop/src/main/native-messaging.main.ts b/apps/desktop/src/main/native-messaging.main.ts
+index 9fea8a4612..656347e840 100644
+--- a/apps/desktop/src/main/native-messaging.main.ts
++++ b/apps/desktop/src/main/native-messaging.main.ts
+@@ -1,5 +1,6 @@
+ // FIXME: Update this file to be type safe and remove this and next line
+ // @ts-strict-ignore
++import { randomUUID, timingSafeEqual } from "crypto";
+ import { existsSync, promises as fs } from "fs";
+ import { homedir, userInfo } from "os";
+ import * as path from "path";
+@@ -15,6 +16,11 @@ import {
+ } from "@bitwarden/common/platform/ipc";
+ import { ipc, windows_registry } from "@bitwarden/desktop-napi";
+ 
++import {
++  ChromeCompanionResponse,
++  chromeCompanionRequestType,
++  parseChromeCompanionRequest,
++} from "../models/chrome-companion";
+ import { isDev } from "../utils";
+ 
+ import { isWindowsStore } from "./platform-utils.main";
+@@ -25,6 +31,9 @@ export class NativeMessagingMain {
+   /** Connected clients by id, with the type each announced; `Unknown` until it announces. */
+   private clients = new Map<number, DesktopIpcPeerClientType>();
+ 
++  private readonly companionClients = new Set<number>();
++  private readonly companionRequests = new Map<number, string>();
++
+   private _messages$ = new Subject<ipc.IpcMessage>();
+   readonly messages$ = this._messages$.asObservable();
+ 
+@@ -35,6 +44,22 @@ export class NativeMessagingMain {
+     private exePath: string,
+     private appPath: string,
+   ) {
++    ipcMain.on(
++      "chromeCompanion.reply",
++      (event, requestId: string, response: ChromeCompanionResponse) => {
++        if (event.sender !== this.windowMain.win?.webContents) {
++          return;
++        }
++        for (const [clientId, pendingRequest] of this.companionRequests) {
++          if (requestId === pendingRequest) {
++            this.companionRequests.delete(clientId);
++            this.sendCompanionReply(clientId, response);
++            return;
++          }
++        }
++      },
++    );
++
+     ipcMain.handle(
+       "nativeMessaging.manifests",
+       async (_event: any, options: { create: boolean }) => {
+@@ -84,6 +109,8 @@ export class NativeMessagingMain {
+     if (this.ipcServer) {
+       this.ipcServer.stop();
+     }
++    this.companionClients.clear();
++    this.companionRequests.clear();
+     this.logService.info("Starting native messaging server");
+     this.ipcServer = await ipc.NativeIpcServer.listen("bw", (error, msg) => {
+       switch (msg.kind) {
+@@ -91,6 +118,15 @@ export class NativeMessagingMain {
+           const announcement = parseAnnouncement(msg.message);
+           const clientType = announcement?.clientType ?? DesktopIpcPeerClientType.Unknown;
+           this.clients.set(msg.clientId, clientType);
++          const extensionId = process.env.ERRIOURWARDEN_CHROME_EXTENSION_ID;
++          if (
++            process.platform === "linux" &&
++            extensionId &&
++            clientType === DesktopIpcPeerClientType.Chrome &&
++            announcement?.extensionId === extensionId
++          ) {
++            this.companionClients.add(msg.clientId);
++          }
+ 
+           // Only the known detail of an untrusted frame is logged.
+           this.logService.info(
+@@ -101,20 +137,33 @@ export class NativeMessagingMain {
+         }
+         case ipc.IpcMessageType.Disconnected: {
+           this.clients.delete(msg.clientId);
++          this.companionClients.delete(msg.clientId);
++          this.companionRequests.delete(msg.clientId);
+ 
+           this.logService.info("Native messaging client " + msg.clientId + " has disconnected");
+           break;
+         }
+-        case ipc.IpcMessageType.Message:
++        case ipc.IpcMessageType.Message: {
++          let isCompanionRequest = false;
+           try {
+             const msgJson = JSON.parse(msg.message);
++            isCompanionRequest = msgJson?.type === chromeCompanionRequestType;
++            if (isCompanionRequest) {
++              this.handleCompanionRequest(msg.clientId, msgJson);
++              return;
++            }
+             this.logService.debug("Native messaging message:", msgJson);
+             this._messages$.next(msg);
+             this.windowMain.win?.webContents.send("nativeMessaging", msgJson);
+           } catch (e) {
+-            this.logService.warning("Error processing message:", e, msg.message);
++            if (isCompanionRequest) {
++              this.logService.warning("Failed to process ErriourWarden Chrome request");
++            } else {
++              this.logService.warning("Error processing message:", e, msg.message);
++            }
+           }
+           break;
++        }
+ 
+         default:
+           this.logService.warning("Unknown message type:", msg.kind, msg.message);
+@@ -133,6 +182,42 @@ export class NativeMessagingMain {
+     });
+   }
+ 
++  private sendCompanionReply(clientId: number, response: ChromeCompanionResponse) {
++    this.ipcServer?.sendTo(
++      clientId,
++      JSON.stringify({ type: chromeCompanionRequestType, response }),
++    );
++  }
++
++  private handleCompanionRequest(
++    clientId: number,
++    message: { token?: unknown; request?: unknown },
++  ) {
++    const expectedToken = process.env.ERRIOURWARDEN_CHROME_TOKEN;
++    if (
++      !this.companionClients.has(clientId) ||
++      !expectedToken ||
++      !/^[0-9a-f]{64}$/.test(expectedToken) ||
++      typeof message.token !== "string" ||
++      !/^[0-9a-f]{64}$/.test(message.token) ||
++      !timingSafeEqual(Buffer.from(message.token, "hex"), Buffer.from(expectedToken, "hex"))
++    ) {
++      this.sendCompanionReply(clientId, { status: "denied" });
++      return;
++    }
++
++    const request = parseChromeCompanionRequest(message.request);
++    const webContents = this.windowMain.win?.webContents;
++    if (!request || !webContents || this.companionRequests.has(clientId)) {
++      this.sendCompanionReply(clientId, { status: "unavailable" });
++      return;
++    }
++
++    const requestId = randomUUID();
++    this.companionRequests.set(clientId, requestId);
++    webContents.send("chromeCompanion.request", requestId, request);
++  }
++
+   /**
+    * The client type a connected client announced, `Unknown` for one that announced none, or
+    * `undefined` for a client that is not connected.
+diff --git a/apps/desktop/src/models/chrome-companion.ts b/apps/desktop/src/models/chrome-companion.ts
+new file mode 100644
+index 0000000000..0f9689e0e2
+--- /dev/null
++++ b/apps/desktop/src/models/chrome-companion.ts
+@@ -0,0 +1,52 @@
++export const chromeCompanionRequestType = "erriourwarden-chrome-v1";
++
++type Search = { action: "search"; url: string; query: string };
++type Get = { action: "fill" | "copyPassword" | "copyTotp"; url: string; id: string };
++export type ChromeCompanionRequest = Search | Get;
++
++export type ChromeCompanionResponse =
++  | { status: "locked" | "unavailable" | "denied" }
++  | {
++      status: "ok";
++      items: {
++        id: string;
++        name: string;
++        username: string;
++        matches: boolean;
++        hasPassword: boolean;
++        hasTotp: boolean;
++      }[];
++    }
++  | { status: "ok"; copied: true }
++  | { status: "ok"; value: string; username: string };
++
++export function parseChromeCompanionRequest(value: unknown): ChromeCompanionRequest | undefined {
++  if (
++    !value ||
++    typeof value !== "object" ||
++    !("url" in value) ||
++    typeof value.url !== "string" ||
++    value.url.length > 8192 ||
++    !("action" in value)
++  ) {
++    return;
++  }
++
++  const url = URL.parse(value.url);
++  if (!url || !["http:", "https:"].includes(url.protocol)) {
++    return;
++  }
++
++  if (value.action === "search" && "query" in value && typeof value.query === "string") {
++    return { action: "search", url: url.href, query: value.query.slice(0, 256).trim() };
++  }
++
++  if (
++    (value.action === "fill" || value.action === "copyPassword" || value.action === "copyTotp") &&
++    "id" in value &&
++    typeof value.id === "string" &&
++    value.id.length <= 64
++  ) {
++    return { action: value.action, url: url.href, id: value.id };
++  }
++}
+diff --git a/apps/desktop/src/platform/preload.ts b/apps/desktop/src/platform/preload.ts
+index e89626c399..a82244babe 100644
+--- a/apps/desktop/src/platform/preload.ts
++++ b/apps/desktop/src/platform/preload.ts
+@@ -16,6 +16,7 @@ import {
+   EnvAccessTokenLocation,
+   accessTokenLocation,
+ } from "../main/platform-utils.main";
++import type { ChromeCompanionResponse } from "../models/chrome-companion";
+ import {
+   EncryptedMessageResponse,
+   Message,
+@@ -80,6 +81,17 @@ const nativeMessaging = {
+   },
+ };
+ 
++const chromeCompanion = {
++  onRequest: (callback: (requestId: string, request: unknown) => void) => {
++    ipcRenderer.on("chromeCompanion.request", (_event, requestId, request) => {
++      callback(requestId, request);
++    });
++  },
++  reply: (requestId: string, response: ChromeCompanionResponse) => {
++    ipcRenderer.send("chromeCompanion.reply", requestId, response);
++  },
++};
++
+ const ipcService = {
+   onMessage: (callback: (message: ForwardedIpcMessage) => void) => {
+     ipcRenderer.on("ipc.onMessage", (_event, message: ForwardedIpcMessage) => {
+@@ -182,6 +194,7 @@ export default {
+   clipboard,
+   powermonitor,
+   nativeMessaging,
++  chromeCompanion,
+   crypto,
+   ephemeralStore,
+   localhostCallbackService,
+diff --git a/apps/desktop/src/services/chrome-companion.service.spec.ts b/apps/desktop/src/services/chrome-companion.service.spec.ts
+new file mode 100644
+index 0000000000..ebbac45f3f
+--- /dev/null
++++ b/apps/desktop/src/services/chrome-companion.service.spec.ts
+@@ -0,0 +1,118 @@
++import { TestBed } from "@angular/core/testing";
++import { mock } from "jest-mock-extended";
++import { of } from "rxjs";
++
++import { AccountService } from "@bitwarden/common/auth/abstractions/account.service";
++import { AuthService } from "@bitwarden/common/auth/abstractions/auth.service";
++import { AuthenticationStatus } from "@bitwarden/common/auth/enums/authentication-status";
++import { BillingAccountProfileStateService } from "@bitwarden/common/billing/abstractions/account/billing-account-profile-state.service";
++import { EventCollectionService } from "@bitwarden/common/dirt/event-logs";
++import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
++import { UserId } from "@bitwarden/common/types/guid";
++import { CipherService } from "@bitwarden/common/vault/abstractions/cipher.service";
++import { TotpService } from "@bitwarden/common/vault/abstractions/totp.service";
++import { CipherRepromptType, CipherType } from "@bitwarden/common/vault/enums";
++import { CipherView } from "@bitwarden/common/vault/models/view/cipher.view";
++import { LoginView } from "@bitwarden/common/vault/models/view/login.view";
++
++import { ChromeCompanionService } from "./chrome-companion.service";
++
++describe("ChromeCompanionService", () => {
++  const userId = "66cbac4d-d0ef-44b7-93c0-5ae50a52f7c0" as UserId;
++  const accountService = mock<AccountService>();
++  const authService = mock<AuthService>();
++  const cipherService = mock<CipherService>();
++  const billing = mock<BillingAccountProfileStateService>();
++  const clipboard = mock<PlatformUtilsService>();
++  const url = "https://example.test/";
++  let service: ChromeCompanionService;
++  let cipher: CipherView;
++
++  beforeEach(() => {
++    jest.resetAllMocks();
++    accountService.activeAccount$ = of({ id: userId, email: "test@example.test" });
++    authService.getAuthStatus.mockResolvedValue(AuthenticationStatus.Unlocked);
++    billing.hasPremiumFromAnySource$.mockReturnValue(of(false));
++    cipher = Object.assign(new CipherView(), {
++      id: "ce4e98e1-b664-4981-9af7-30d369f053be",
++      type: CipherType.Login,
++      name: "Example",
++      login: Object.assign(new LoginView(), { username: "test", password: "example-secret" }),
++    });
++    cipherService.getAllDecryptedForUrl.mockResolvedValue([cipher]);
++    cipherService.getAllDecryptedForIds.mockResolvedValue([cipher]);
++
++    TestBed.configureTestingModule({
++      providers: [
++        { provide: AccountService, useValue: accountService },
++        { provide: AuthService, useValue: authService },
++        { provide: CipherService, useValue: cipherService },
++        { provide: BillingAccountProfileStateService, useValue: billing },
++        { provide: TotpService, useValue: mock<TotpService>() },
++        { provide: EventCollectionService, useValue: mock<EventCollectionService>() },
++        { provide: PlatformUtilsService, useValue: clipboard },
++      ],
++    });
++    service = TestBed.inject(ChromeCompanionService);
++  });
++
++  it("lists matching login metadata without password or TOTP seed", async () => {
++    await expect(service["handle"]({ action: "search", url, query: "" })).resolves.toEqual({
++      status: "ok",
++      items: [
++        {
++          id: cipher.id,
++          name: "Example",
++          username: "test",
++          matches: true,
++          hasPassword: true,
++          hasTotp: false,
++        },
++      ],
++    });
++  });
++
++  it("checks vault state before reading any login", async () => {
++    authService.getAuthStatus.mockResolvedValue(AuthenticationStatus.Locked);
++    await expect(service["handle"]({ action: "fill", url, id: cipher.id })).resolves.toEqual({
++      status: "locked",
++    });
++    expect(cipherService.getAllDecryptedForUrl).not.toHaveBeenCalled();
++  });
++
++  it("does not fill an item from outside the current site's matches", async () => {
++    cipherService.getAllDecryptedForUrl.mockResolvedValue([]);
++    await expect(service["handle"]({ action: "fill", url, id: cipher.id })).resolves.toEqual({
++      status: "denied",
++    });
++  });
++
++  it("rejects login data if the vault locks during a request", async () => {
++    authService.getAuthStatus
++      .mockResolvedValueOnce(AuthenticationStatus.Unlocked)
++      .mockResolvedValue(AuthenticationStatus.Locked);
++    await expect(service["handle"]({ action: "fill", url, id: cipher.id })).resolves.toEqual({
++      status: "locked",
++    });
++  });
++
++  it("honors master-password reprompt and password visibility", async () => {
++    const request = { action: "copyPassword", url, id: cipher.id };
++    cipher.reprompt = CipherRepromptType.Password;
++    await expect(service["handle"](request)).resolves.toEqual({ status: "denied" });
++    cipher.reprompt = CipherRepromptType.None;
++    cipher.viewPassword = false;
++    await expect(service["handle"](request)).resolves.toEqual({ status: "denied" });
++    expect(clipboard.copyToClipboard).not.toHaveBeenCalled();
++  });
++
++  it("copies using the desktop clipboard without returning the password", async () => {
++    await expect(
++      service["handle"]({ action: "copyPassword", url, id: cipher.id }),
++    ).resolves.toEqual({
++      status: "ok",
++      copied: true,
++    });
++    expect(clipboard.copyToClipboard).toHaveBeenCalledWith("example-secret");
++  });
++});
+diff --git a/apps/desktop/src/services/chrome-companion.service.ts b/apps/desktop/src/services/chrome-companion.service.ts
+new file mode 100644
+index 0000000000..427ffec089
+--- /dev/null
++++ b/apps/desktop/src/services/chrome-companion.service.ts
+@@ -0,0 +1,165 @@
++import { inject, Injectable } from "@angular/core";
++import { firstValueFrom } from "rxjs";
++
++import { AccountService } from "@bitwarden/common/auth/abstractions/account.service";
++import { AuthService } from "@bitwarden/common/auth/abstractions/auth.service";
++import { AuthenticationStatus } from "@bitwarden/common/auth/enums/authentication-status";
++import { BillingAccountProfileStateService } from "@bitwarden/common/billing/abstractions/account/billing-account-profile-state.service";
++import { EventCollectionService, EventType } from "@bitwarden/common/dirt/event-logs";
++import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
++import { UserId } from "@bitwarden/common/types/guid";
++import { CipherService } from "@bitwarden/common/vault/abstractions/cipher.service";
++import { TotpService } from "@bitwarden/common/vault/abstractions/totp.service";
++import { CipherRepromptType, CipherType } from "@bitwarden/common/vault/enums";
++import { CipherView } from "@bitwarden/common/vault/models/view/cipher.view";
++
++import {
++  ChromeCompanionRequest,
++  ChromeCompanionResponse,
++  parseChromeCompanionRequest,
++} from "../models/chrome-companion";
++
++@Injectable({ providedIn: "root" })
++export class ChromeCompanionService {
++  private readonly accountService = inject(AccountService);
++  private readonly authService = inject(AuthService);
++  private readonly cipherService = inject(CipherService);
++  private readonly totpService = inject(TotpService);
++  private readonly billing = inject(BillingAccountProfileStateService);
++  private readonly platformUtils = inject(PlatformUtilsService);
++  private readonly eventCollection = inject(EventCollectionService);
++
++  init() {
++    ipc.platform.chromeCompanion.onRequest((requestId, payload) => {
++      void this.handle(payload).then(
++        (response) => ipc.platform.chromeCompanion.reply(requestId, response),
++        () => ipc.platform.chromeCompanion.reply(requestId, { status: "unavailable" }),
++      );
++    });
++  }
++
++  private async unlockedAccount(): Promise<UserId | undefined> {
++    const account = await firstValueFrom(this.accountService.activeAccount$);
++    if (
++      account &&
++      (await this.authService.getAuthStatus(account.id)) === AuthenticationStatus.Unlocked
++    ) {
++      return account.id;
++    }
++  }
++
++  private async handle(payload: unknown): Promise<ChromeCompanionResponse> {
++    const request = parseChromeCompanionRequest(payload);
++    if (!request) {
++      return { status: "denied" };
++    }
++
++    const userId = await this.unlockedAccount();
++    if (!userId) {
++      return { status: "locked" };
++    }
++
++    const response = await this.run(userId, request);
++    return (await this.unlockedAccount()) === userId ? response : { status: "locked" };
++  }
++
++  private isLogin(cipher: CipherView) {
++    return (
++      cipher.type === CipherType.Login && cipher.login && !cipher.isDeleted && !cipher.isArchived
++    );
++  }
++
++  private canReleaseSecret(cipher: CipherView) {
++    return cipher.viewPassword && cipher.reprompt === CipherRepromptType.None;
++  }
++
++  private async run(
++    userId: UserId,
++    request: ChromeCompanionRequest,
++  ): Promise<ChromeCompanionResponse> {
++    switch (request.action) {
++      case "search": {
++        const matches = await this.cipherService.getAllDecryptedForUrl(request.url, userId);
++        const query = request.query.toLocaleLowerCase();
++        const ciphers = query ? await this.cipherService.getAllDecrypted(userId) : matches;
++        const hasPremium = await firstValueFrom(this.billing.hasPremiumFromAnySource$(userId));
++        const matchingIds = new Set(matches.map((cipher) => cipher.id));
++        const items = ciphers
++          .filter((cipher) => this.isLogin(cipher))
++          .filter(
++            (cipher) =>
++              !query ||
++              [
++                cipher.name,
++                cipher.login.username,
++                ...(cipher.login.uris ?? []).map(({ uri }) => uri),
++              ].some((value) => value?.toLocaleLowerCase().includes(query)),
++          )
++          .sort((a, b) => a.name.localeCompare(b.name))
++          .slice(0, 100)
++          .map((cipher) => ({
++            id: cipher.id,
++            name: cipher.name,
++            username: cipher.login.username ?? "",
++            matches: matchingIds.has(cipher.id),
++            hasPassword: this.canReleaseSecret(cipher) && Boolean(cipher.login.password),
++            hasTotp:
++              this.canReleaseSecret(cipher) &&
++              Boolean(cipher.login.totp) &&
++              (cipher.organizationUseTotp || hasPremium),
++          }));
++        return { status: "ok", items };
++      }
++      case "fill":
++      case "copyPassword":
++      case "copyTotp": {
++        const ciphers =
++          request.action === "fill"
++            ? await this.cipherService.getAllDecryptedForUrl(request.url, userId)
++            : await this.cipherService.getAllDecryptedForIds(userId, [request.id]);
++        const cipher = ciphers.find((item) => item.id === request.id);
++        if (!cipher || !this.isLogin(cipher) || !this.canReleaseSecret(cipher)) {
++          return { status: "denied" };
++        }
++
++        if (request.action === "copyTotp") {
++          if (
++            !cipher.login.totp ||
++            (!cipher.organizationUseTotp &&
++              !(await firstValueFrom(this.billing.hasPremiumFromAnySource$(userId))))
++          ) {
++            return { status: "denied" };
++          }
++          const { code } = await firstValueFrom(this.totpService.getCode$(cipher.login.totp));
++          return this.copy(userId, code);
++        }
++
++        if (!cipher.login.password) {
++          return { status: "denied" };
++        }
++        if (request.action === "copyPassword") {
++          const result = await this.copy(userId, cipher.login.password);
++          if (result.status === "ok") {
++            await this.eventCollection.collect(EventType.Cipher_ClientCopiedPassword, cipher.id);
++          }
++          return result;
++        }
++
++        await this.eventCollection.collect(EventType.Cipher_ClientAutofilled, cipher.id);
++        return {
++          status: "ok",
++          value: cipher.login.password,
++          username: cipher.login.username ?? "",
++        };
++      }
++    }
++  }
++
++  private async copy(userId: UserId, value: string): Promise<ChromeCompanionResponse> {
++    if ((await this.unlockedAccount()) !== userId) {
++      return { status: "locked" };
++    }
++    this.platformUtils.copyToClipboard(value);
++    return { status: "ok", copied: true };
++  }
++}
+diff --git a/apps/desktop/src/services/native-messaging.service.ts b/apps/desktop/src/services/native-messaging.service.ts
+index e5f853b422..bb9c1934d3 100644
+--- a/apps/desktop/src/services/native-messaging.service.ts
++++ b/apps/desktop/src/services/native-messaging.service.ts
+@@ -4,6 +4,7 @@ import { isForwardedIpcMessage, isIpcMessage } from "@bitwarden/common/platform/
+ 
+ import { Message } from "../models/native-messaging/message";
+ 
++import { ChromeCompanionService } from "./chrome-companion.service";
+ import { DuckDuckGoMessageHandlerService } from "./duckduckgo-message-handler.service";
+ 
+ /**
+@@ -16,9 +17,13 @@ import { DuckDuckGoMessageHandlerService } from "./duckduckgo-message-handler.se
+  */
+ @Injectable()
+ export class NativeMessagingService {
+-  constructor(private duckduckgoMessageHandler: DuckDuckGoMessageHandlerService) {}
++  constructor(
++    private duckduckgoMessageHandler: DuckDuckGoMessageHandlerService,
++    private chromeCompanion: ChromeCompanionService,
++  ) {}
+ 
+   init() {
++    this.chromeCompanion.init();
+     ipc.platform.nativeMessaging.onMessage((message) => this.messageHandler(message));
+   }
+ 
