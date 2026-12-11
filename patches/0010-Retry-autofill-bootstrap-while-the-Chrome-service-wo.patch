@@ -1,20 +1,22 @@
-From aa4ccbb1163a10199e947f89ecdd22929d3b79c5 Mon Sep 17 00:00:00 2001
+From 722589ac5604b15efce74653191375fc4b1744a2 Mon Sep 17 00:00:00 2001
 From: ErriourMe <erriour.me@gmail.com>
 Date: Fri, 11 Dec 2026 20:47:24 +0300
 Subject: [PATCH] Retry autofill bootstrap while the Chrome service worker
  starts
 
 ---
- .../trigger-autofill-script-injection.spec.ts | 20 +++++++++++++++
+ .../trigger-autofill-script-injection.spec.ts | 22 ++++++++++++++++
  .../trigger-autofill-script-injection.ts      | 25 ++++++++++++++++---
- .../src/background/runtime.background.ts      |  1 +
- 3 files changed, 43 insertions(+), 3 deletions(-)
+ ...inline-menu-field-qualification.service.ts | 15 ++++++++---
+ .../browser/src/background/main.background.ts | 18 ++++++++++++-
+ .../src/background/runtime.background.ts      |  5 ++++
+ 5 files changed, 77 insertions(+), 8 deletions(-)
 
 diff --git a/apps/browser/src/autofill/content/trigger-autofill-script-injection.spec.ts b/apps/browser/src/autofill/content/trigger-autofill-script-injection.spec.ts
-index 317f63e756..1f98b5199a 100644
+index 317f63e756..6d5734ddcf 100644
 --- a/apps/browser/src/autofill/content/trigger-autofill-script-injection.spec.ts
 +++ b/apps/browser/src/autofill/content/trigger-autofill-script-injection.spec.ts
-@@ -5,6 +5,26 @@ describe("TriggerAutofillScriptInjection", () => {
+@@ -5,6 +5,28 @@ describe("TriggerAutofillScriptInjection", () => {
    });
  
    describe("init", () => {
@@ -23,10 +25,12 @@ index 317f63e756..1f98b5199a 100644
 +      try {
 +        jest
 +          .mocked(chrome.runtime.sendMessage)
-+          .mockRejectedValueOnce(
-+            new Error("Could not establish connection. Receiving end does not exist."),
++          .mockImplementationOnce(() =>
++            Promise.reject(
++              new Error("Could not establish connection. Receiving end does not exist."),
++            ),
 +          )
-+          .mockResolvedValueOnce(undefined);
++          .mockImplementationOnce(() => Promise.resolve(undefined));
 +
 +        // eslint-disable-next-line @typescript-eslint/no-require-imports
 +        require("../content/trigger-autofill-script-injection");
@@ -71,8 +75,67 @@ index 9db691c135..fbc92c3ffb 100644
 +}
 +
 +void requestAutofillScripts();
+diff --git a/apps/browser/src/autofill/services/inline-menu-field-qualification.service.ts b/apps/browser/src/autofill/services/inline-menu-field-qualification.service.ts
+index 63121f55db..832942570f 100644
+--- a/apps/browser/src/autofill/services/inline-menu-field-qualification.service.ts
++++ b/apps/browser/src/autofill/services/inline-menu-field-qualification.service.ts
+@@ -1,3 +1,5 @@
++import { Observable } from "rxjs";
++
+ import AutofillField from "../models/autofill-field";
+ import AutofillPageDetails from "../models/autofill-page-details";
+ import { sendExtensionMessage } from "../utils";
+@@ -155,10 +157,15 @@ export class InlineMenuFieldQualificationService implements InlineMenuFieldQuali
+     return false;
+   }
+ 
+-  constructor() {
+-    void sendExtensionMessage("getUserPremiumStatus").then((premiumStatus) => {
+-      this.premiumEnabled = !!premiumStatus?.result;
+-    });
++  constructor(premiumStatus$?: Observable<boolean>) {
++    if (premiumStatus$) {
++      premiumStatus$.subscribe((enabled) => (this.premiumEnabled = enabled));
++      return;
++    }
++    void sendExtensionMessage("getUserPremiumStatus").then(
++      (premiumStatus) => (this.premiumEnabled = !!premiumStatus?.result),
++      () => (this.premiumEnabled = false),
++    );
+   }
+ 
+   /**
+diff --git a/apps/browser/src/background/main.background.ts b/apps/browser/src/background/main.background.ts
+index 19c869d514..a199ebc3a4 100644
+--- a/apps/browser/src/background/main.background.ts
++++ b/apps/browser/src/background/main.background.ts
+@@ -1766,7 +1766,23 @@ export default class MainBackground {
+       this.accountService,
+     );
+ 
+-    this.inlineMenuFieldQualificationService = new InlineMenuFieldQualificationService();
++    const autofillPremium$ = desktopVault
++      ? desktopVault.activeStructure$.pipe(
++          map(
++            (profile) =>
++              profile?.premiumPersonal === true || profile?.premiumFromOrganization === true,
++          ),
++        )
++      : this.accountService.activeAccount$.pipe(
++          switchMap((account) =>
++            account
++              ? this.billingAccountProfileStateService.hasPremiumFromAnySource$(account.id)
++              : of(false),
++          ),
++        );
++    this.inlineMenuFieldQualificationService = new InlineMenuFieldQualificationService(
++      autofillPremium$,
++    );
+     this.autofillTriageService = new AutofillTriageService(
+       this.inlineMenuFieldQualificationService,
+     );
 diff --git a/apps/browser/src/background/runtime.background.ts b/apps/browser/src/background/runtime.background.ts
-index 56874bae9c..77fe399c7d 100644
+index 56874bae9c..64b4aae722 100644
 --- a/apps/browser/src/background/runtime.background.ts
 +++ b/apps/browser/src/background/runtime.background.ts
 @@ -132,6 +132,7 @@ export default class RuntimeBackground {
@@ -83,3 +146,14 @@ index 56874bae9c..77fe399c7d 100644
          VaultMessages.checkBwInstalled,
          GET_CIPHER_LIST_VIEWS,
        ];
+@@ -320,6 +321,10 @@ export default class RuntimeBackground {
+         return await this.main.biometricsService.canEnableBiometricUnlock();
+       }
+       case "getUserPremiumStatus": {
++        if (this.desktopVault) {
++          const profile = await firstValueFrom(this.desktopVault.activeStructure$);
++          return profile?.premiumPersonal === true || profile?.premiumFromOrganization === true;
++        }
+         const activeUserId = await firstValueFrom(
+           this.accountService.activeAccount$.pipe(map((a) => a?.id)),
+         );
