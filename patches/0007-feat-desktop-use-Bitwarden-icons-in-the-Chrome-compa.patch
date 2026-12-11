@@ -1,0 +1,45 @@
+From 8b9e1925600b8ea82fdd67f4e8ee44a74dd169a4 Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 18:44:42 +0300
+Subject: [PATCH] feat(desktop): use Bitwarden icons in the Chrome companion
+
+---
+ apps/desktop/chrome-companion/dev.sh        |  2 ++
+ apps/desktop/chrome-companion/manifest.json | 10 ++++++++++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/apps/desktop/chrome-companion/dev.sh b/apps/desktop/chrome-companion/dev.sh
+index b174836b0d..146daa1313 100755
+--- a/apps/desktop/chrome-companion/dev.sh
++++ b/apps/desktop/chrome-companion/dev.sh
+@@ -14,6 +14,8 @@ case "${1:-}" in
+     [[ $# == 2 ]] || usage
+     mkdir -- "$2"
+     cp -- "$source_dir"/{manifest.json,popup.html,popup.css,popup.js,browser-api.js} "$2"
++    mkdir -- "$2/images"
++    cp -- "$source_dir"/../../browser/src/images/icon{16,19,32,38,48,128}.png "$2/images/"
+     printf 'Chrome → Load unpacked → %s\n' "$(realpath -- "$2")"
+     ;;
+   launch)
+diff --git a/apps/desktop/chrome-companion/manifest.json b/apps/desktop/chrome-companion/manifest.json
+index 3c77c05ef4..1996458e3e 100644
+--- a/apps/desktop/chrome-companion/manifest.json
++++ b/apps/desktop/chrome-companion/manifest.json
+@@ -4,7 +4,17 @@
+   "description": "Use the vault unlocked in the ErriourWarden desktop app.",
+   "version": "0.1.0",
+   "permissions": ["activeTab", "scripting", "nativeMessaging"],
++  "icons": {
++    "16": "images/icon16.png",
++    "32": "images/icon32.png",
++    "48": "images/icon48.png",
++    "128": "images/icon128.png"
++  },
+   "action": {
++    "default_icon": {
++      "19": "images/icon19.png",
++      "38": "images/icon38.png"
++    },
+     "default_title": "ErriourWarden",
+     "default_popup": "popup.html"
+   }
