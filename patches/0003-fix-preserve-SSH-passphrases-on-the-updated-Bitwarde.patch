@@ -1,0 +1,166 @@
+From 25948229f7b5778c3d76f1f32c577318db23d425 Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 12:26:43 +0300
+Subject: [PATCH 3/3] fix: preserve SSH passphrases on the updated Bitwarden
+ base
+
+---
+ .../desktop_native/ssh_agent/Cargo.toml       |  4 +--
+ .../ssh_agent/src/storage/keydata.rs          | 13 ++++----
+ .../bitwarden/bitwarden-json-importer.ts      | 18 +++++++++--
+ ...warden-password-protected-importer.spec.ts | 30 ++++++++++++++++++-
+ 4 files changed, 50 insertions(+), 15 deletions(-)
+
+diff --git a/apps/desktop/desktop_native/ssh_agent/Cargo.toml b/apps/desktop/desktop_native/ssh_agent/Cargo.toml
+index 003094b5c9..e3d2478044 100644
+--- a/apps/desktop/desktop_native/ssh_agent/Cargo.toml
++++ b/apps/desktop/desktop_native/ssh_agent/Cargo.toml
+@@ -9,6 +9,7 @@ publish = { workspace = true }
+ anyhow = { workspace = true }
+ async-trait = { workspace = true }
+ base64 = { workspace = true }
++bitwarden-random = { workspace = true }
+ mockall = { workspace = true }
+ rkyv = "=0.8.17"
+ # rsa, sha2 and signature track the majors that ssh-key 0.7 builds on; mixing majors makes the
+@@ -44,9 +45,6 @@ windows = { workspace = true, features = [
+     "Win32_System_Pipes",
+ ] }
+ 
+-[dev-dependencies]
+-bitwarden-random = { workspace = true }
+-
+ [target.'cfg(unix)'.dev-dependencies]
+ mockall = { workspace = true }
+ rand = { workspace = true }
+diff --git a/apps/desktop/desktop_native/ssh_agent/src/storage/keydata.rs b/apps/desktop/desktop_native/ssh_agent/src/storage/keydata.rs
+index 03823878bf..cb436c5959 100644
+--- a/apps/desktop/desktop_native/ssh_agent/src/storage/keydata.rs
++++ b/apps/desktop/desktop_native/ssh_agent/src/storage/keydata.rs
+@@ -3,10 +3,8 @@
+ 
+ use anyhow::{Result, anyhow};
+ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+-use ssh_key::{
+-    Algorithm, HashAlg, LineEnding,
+-    rand_core::{OsRng, RngCore},
+-};
++use bitwarden_random::rng;
++use ssh_key::{Algorithm, HashAlg, LineEnding, rand_core::Rng};
+ use tracing::warn;
+ 
+ use crate::crypto::{PrivateKey, PublicKey};
+@@ -66,11 +64,10 @@ impl SSHKeyData {
+     ///
+     /// Returns an error if key generation, encryption or serialization fails.
+     pub fn generate_protected() -> Result<(String, String, String, String)> {
+-        let mut rng = OsRng;
++        let mut rng = rng();
+         let key = ssh_key::PrivateKey::random(&mut rng, Algorithm::Ed25519)?;
+         let mut random = [0; 32];
+-        rng.try_fill_bytes(&mut random)
+-            .map_err(|error| anyhow!(error))?;
++        rng.fill_bytes(&mut random);
+         let passphrase = URL_SAFE_NO_PAD.encode(random);
+         let encrypted_key = key.encrypt(&mut rng, passphrase.as_bytes())?;
+         Ok((
+@@ -97,7 +94,7 @@ impl SSHKeyData {
+         } else {
+             key
+         };
+-        let encrypted_key = key.encrypt(&mut OsRng, new_passphrase.as_bytes())?;
++        let encrypted_key = key.encrypt(&mut rng(), new_passphrase.as_bytes())?;
+         Ok(encrypted_key.to_openssh(LineEnding::LF)?.to_string())
+     }
+ 
+diff --git a/libs/importer/src/importers/bitwarden/bitwarden-json-importer.ts b/libs/importer/src/importers/bitwarden/bitwarden-json-importer.ts
+index 796d24d842..6d1e4490be 100644
+--- a/libs/importer/src/importers/bitwarden/bitwarden-json-importer.ts
++++ b/libs/importer/src/importers/bitwarden/bitwarden-json-importer.ts
+@@ -9,6 +9,7 @@ import { ConfigService } from "@bitwarden/common/platform/abstractions/config/co
+ import { LogService } from "@bitwarden/common/platform/abstractions/log.service";
+ import { CipherType } from "@bitwarden/common/vault/enums";
+ import { CipherView } from "@bitwarden/common/vault/models/view/cipher.view";
++import { isSshKeyPassphraseField } from "@bitwarden/common/vault/models/view/ssh-key-passphrase";
+ import {
+   SshKeyImporter,
+   SshKeyImportError,
+@@ -101,8 +102,8 @@ export class BitwardenJsonImporter extends BaseImporter implements Importer {
+   }
+ 
+   /**
+-   * Replaces the SSH key of `cipher` with the SDK's re-encoding of it. Returns false, and reports
+-   * `id` in `importResult`, for a key the SDK cannot import.
++   * Validates the SSH key with the SDK while preserving the encrypted OpenSSH key for
++   * ErriourWarden entries that include its passphrase. Reports keys the SDK cannot import.
+    */
+   protected async reencodeSshKey(
+     cipher: CipherView,
+@@ -111,7 +112,18 @@ export class BitwardenJsonImporter extends BaseImporter implements Importer {
+   ): Promise<boolean> {
+     await this.sshKeyImporter.loadFeatureFlags();
+     try {
+-      cipher.sshKey = this.sshKeyImporter.import(cipher.sshKey?.privateKey);
++      const privateKey = cipher.sshKey?.privateKey;
++      const passphrase = cipher.fields?.find(isSshKeyPassphraseField)?.value;
++      const preserveOpenSsh =
++        passphrase && privateKey?.startsWith("-----BEGIN OPENSSH PRIVATE KEY-----");
++      const imported = this.sshKeyImporter.import(
++        privateKey,
++        preserveOpenSsh ? passphrase : undefined,
++      );
++      if (preserveOpenSsh) {
++        imported.privateKey = privateKey;
++      }
++      cipher.sshKey = imported;
+       return true;
+     } catch (e) {
+       if (!(e instanceof SshKeyImportError)) {
+diff --git a/libs/importer/src/importers/bitwarden/bitwarden-password-protected-importer.spec.ts b/libs/importer/src/importers/bitwarden/bitwarden-password-protected-importer.spec.ts
+index fdff4a7816..9713b2f79b 100644
+--- a/libs/importer/src/importers/bitwarden/bitwarden-password-protected-importer.spec.ts
++++ b/libs/importer/src/importers/bitwarden/bitwarden-password-protected-importer.spec.ts
+@@ -11,7 +11,8 @@ import { mockAccountInfoWith } from "@bitwarden/common/spec";
+ import { emptyGuid, OrganizationId } from "@bitwarden/common/types/guid";
+ import { OrgKey, UserKey } from "@bitwarden/common/types/key";
+ import { CipherService } from "@bitwarden/common/vault/abstractions/cipher.service";
+-import { CipherType } from "@bitwarden/common/vault/enums";
++import { CipherType, FieldType } from "@bitwarden/common/vault/enums";
++import { SSH_KEY_PASSPHRASE_FIELD_NAME } from "@bitwarden/common/vault/models/view/ssh-key-passphrase";
+ import { KeyService } from "@bitwarden/key-management";
+ // eslint-disable-next-line no-restricted-imports
+ import { EncryptService, KdfType, KeyGenerationService } from "@bitwarden/legacy-crypto";
+@@ -137,6 +138,33 @@ describe("BitwardenPasswordProtectedImporter", () => {
+       expect(result.ciphers[0].sshKey.keyFingerprint).toMatch(/^SHA256:/);
+     });
+ 
++    it("restores a protected OpenSSH key together with its passphrase", async () => {
++      // Fixture-only key encrypted with the passphrase below.
++      const privateKey = `-----BEGIN OPENSSH PRIVATE KEY-----
++b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABBPpwKa7I
++y6jV6feYqr8J/UAAAAIAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIEv3X2iojqNkZ78j
++a29gXEe8RPUvewDS3IguHbHLJoOFAAAAkHp39a7ZFrD7KNlk/SC76nIv5b5NdfWvDe1XDJ
++7qzwCMc42fA1Ty74N3AwlWKua0UqO1lGU0Dp6oPgTCXepg6u4h5uasqrW8PqQopO9blJz1
++1Y0esWVKA5DPTCbYUkDkRq75r4s8gDuZnnIauEY9R1O3mwM/ZS9AgVado+I6kiH6B/x4Lf
+++s4PlAHq5TjvTcMg==
++-----END OPENSSH PRIVATE KEY-----
++`;
++      const passphrase = {
++        name: SSH_KEY_PASSPHRASE_FIELD_NAME,
++        type: FieldType.Hidden,
++        value: "fixture passphrase",
++      };
++      const exported = JSON.parse(unencryptedExportWithSshKey(privateKey));
++      exported.items[0].fields = [passphrase];
++
++      const result = await importer.parse(JSON.stringify(exported));
++
++      expect(result.errors).toEqual([]);
++      expect(result.ciphers[0].sshKey.privateKey).toBe(privateKey);
++      expect(result.ciphers[0].sshKey.publicKey).toMatch(/^ssh-ed25519 /);
++      expect(result.ciphers[0].fields).toEqual([expect.objectContaining(passphrase)]);
++    });
++
+     it("imports an ECDSA key while the SSHecdsa flag is on", async () => {
+       configService.getFeatureFlag.mockImplementation(
+         async (flag: FeatureFlag) => flag === FeatureFlag.SSHecdsa,

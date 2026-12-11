@@ -1,0 +1,118 @@
+From 8f0b22fa6dd0177821ea0af987f70f80d9df1e7d Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Thu, 26 Nov 2026 22:05:20 +0300
+Subject: [PATCH 1/3] feat: local Linux install script, Wayland by default,
+ ErriourWarden window title
+
+---
+ apps/desktop/package.json                   |  1 +
+ apps/desktop/resources/linux-wrapper.sh     |  6 +--
+ apps/desktop/scripts/install-linux-local.sh | 42 +++++++++++++++++++++
+ apps/desktop/src/index.html                 |  2 +-
+ apps/desktop/src/main/window.main.ts        |  2 +-
+ 5 files changed, 46 insertions(+), 7 deletions(-)
+ create mode 100755 apps/desktop/scripts/install-linux-local.sh
+
+diff --git a/apps/desktop/package.json b/apps/desktop/package.json
+index 5d0e15bcf6..fab5a4054f 100644
+--- a/apps/desktop/package.json
++++ b/apps/desktop/package.json
+@@ -86,6 +86,7 @@
+     "pack:win:ci": "npm run clean:dist && electron-builder --win --x64 --arm64 -p never",
+     "dist:dir": "npm run build && npm run pack:dir",
+     "dist:lin": "npm run build && npm run pack:lin",
++    "install:lin:local": "./scripts/install-linux-local.sh",
+     "dist:lin:arm64": "npm run build && npm run pack:lin:arm64",
+     "dist:oss:lin": "npm run build:oss && npm run pack:lin",
+     "dist:oss:lin:arm64": "npm run build:oss && npm run pack:lin:arm64",
+diff --git a/apps/desktop/resources/linux-wrapper.sh b/apps/desktop/resources/linux-wrapper.sh
+index 689e79dd33..999d7760a5 100644
+--- a/apps/desktop/resources/linux-wrapper.sh
++++ b/apps/desktop/resources/linux-wrapper.sh
+@@ -52,11 +52,7 @@ echo "Display mode: $DISPLAY_MODE"
+ case "$DISPLAY_MODE" in
+   X11) PARAMS="--enable-features=UseOzonePlatform --ozone-platform=x11" ;;
+   WAYLAND) PARAMS="--enable-features=UseOzonePlatform,WaylandWindowDecorations --ozone-platform=wayland" ;;
+-  # Electron 45 resolved the Wayland + hardware-acceleration crash (PM-31080).
+-  # Let Electron auto-detect the platform, which prefers Wayland when available.
+-  # Note: --enable-features=UseOzonePlatform is redundant in Electron 45+ (ozone
+-  # is enabled by default) and is intentionally omitted here.
+-  AUTO) PARAMS="--ozone-platform-hint=auto" ;;
++  AUTO) PARAMS="--enable-features=UseOzonePlatform,WaylandWindowDecorations --ozone-platform=wayland" ;;
+   *)
+     echo "Unknown DISPLAY_MODE '$DISPLAY_MODE', falling back to X11" >&2
+     PARAMS="--enable-features=UseOzonePlatform --ozone-platform=x11"
+diff --git a/apps/desktop/scripts/install-linux-local.sh b/apps/desktop/scripts/install-linux-local.sh
+new file mode 100755
+index 0000000000..225d90f133
+--- /dev/null
++++ b/apps/desktop/scripts/install-linux-local.sh
+@@ -0,0 +1,42 @@
++#!/bin/sh
++set -eu
++
++DESKTOP_DIR=$(cd "$(dirname "$0")/.." && pwd)
++ROOT_DIR=$(cd "$DESKTOP_DIR/../.." && pwd)
++PREFIX="${PREFIX:-$HOME/.local}"
++APP_DIR="$PREFIX/opt/bitwarden"
++
++cd "$ROOT_DIR"
++if [ ! -f node_modules/.package-lock.json ] || [ package-lock.json -nt node_modules/.package-lock.json ]; then
++  npm ci
++fi
++
++cd "$DESKTOP_DIR"
++npm run build-native
++npm run build
++npx electron-builder --linux dir --x64 -p never
++
++rm -rf "$APP_DIR"
++mkdir -p "$PREFIX/opt" "$PREFIX/bin" "$PREFIX/share/applications"
++cp -a dist/linux-unpacked "$APP_DIR"
++ln -sf "$APP_DIR/bitwarden" "$PREFIX/bin/bitwarden"
++
++for icon in resources/icons/*.png; do
++  size=$(basename "$icon" .png)
++  mkdir -p "$PREFIX/share/icons/hicolor/$size/apps"
++  cp "$icon" "$PREFIX/share/icons/hicolor/$size/apps/com.bitwarden.desktop.png"
++done
++
++sed -e "s|^Exec=bitwarden |Exec=$APP_DIR/bitwarden |" -e "s|^StartupWMClass=.*|StartupWMClass=Bitwarden|" \
++  resources/com.bitwarden.desktop.desktop > "$PREFIX/share/applications/bitwarden.desktop"
++
++for manifest in "$HOME"/.mozilla/native-messaging-hosts/com.8bit.bitwarden.json \
++  "$HOME"/.config/*/NativeMessagingHosts/com.8bit.bitwarden.json; do
++  [ -f "$manifest" ] && sed -i "s|\"path\": \"[^\"]*\"|\"path\": \"$APP_DIR/desktop_proxy\"|" "$manifest"
++done
++
++update-desktop-database "$PREFIX/share/applications" 2>/dev/null || true
++gtk-update-icon-cache -q "$PREFIX/share/icons/hicolor" 2>/dev/null || true
++xdg-mime default bitwarden.desktop x-scheme-handler/bitwarden 2>/dev/null || true
++
++echo "Installed to $APP_DIR"
+diff --git a/apps/desktop/src/index.html b/apps/desktop/src/index.html
+index 044d7eb0e2..c5bbd0897f 100644
+--- a/apps/desktop/src/index.html
++++ b/apps/desktop/src/index.html
+@@ -8,7 +8,7 @@
+         img-src 'self' data: *; child-src *; frame-src *; connect-src *;"
+     />
+     <meta name="viewport" content="width=device-width, initial-scale=1" />
+-    <title>Bitwarden</title>
++    <title>ErriourWarden</title>
+     <base href="" />
+   </head>
+   <body>
+diff --git a/apps/desktop/src/main/window.main.ts b/apps/desktop/src/main/window.main.ts
+index 3a6e38dbf5..5a7a3b1b7c 100644
+--- a/apps/desktop/src/main/window.main.ts
++++ b/apps/desktop/src/main/window.main.ts
+@@ -475,7 +475,7 @@ export class WindowMain {
+       minHeight: 500,
+       x: this.windowStates[mainWindowSizeKey].x,
+       y: this.windowStates[mainWindowSizeKey].y,
+-      title: app.name,
++      title: "ErriourWarden",
+       icon: this.windowIcon(),
+       titleBarStyle: isMac() ? "hiddenInset" : undefined,
+       show: false,

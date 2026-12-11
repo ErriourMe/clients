@@ -52,7 +52,11 @@ echo "Display mode: $DISPLAY_MODE"
 case "$DISPLAY_MODE" in
   X11) PARAMS="--enable-features=UseOzonePlatform --ozone-platform=x11" ;;
   WAYLAND) PARAMS="--enable-features=UseOzonePlatform,WaylandWindowDecorations --ozone-platform=wayland" ;;
-  AUTO) PARAMS="--enable-features=UseOzonePlatform,WaylandWindowDecorations --ozone-platform=wayland" ;;
+  # Electron 45 resolved the Wayland + hardware-acceleration crash (PM-31080).
+  # Let Electron auto-detect the platform, which prefers Wayland when available.
+  # Note: --enable-features=UseOzonePlatform is redundant in Electron 45+ (ozone
+  # is enabled by default) and is intentionally omitted here.
+  AUTO) PARAMS="--ozone-platform-hint=auto" ;;
   *)
     echo "Unknown DISPLAY_MODE '$DISPLAY_MODE', falling back to X11" >&2
     PARAMS="--enable-features=UseOzonePlatform --ozone-platform=x11"
