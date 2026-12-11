@@ -1,0 +1,204 @@
+From 856994ca6c0a2250b971e803d7b2dd453f242c7c Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 18:16:02 +0300
+Subject: [PATCH] feat(desktop): make the vault owner column optional
+
+---
+ .../app/accounts/settings-dialog.component.html   | 10 ++++++++++
+ .../accounts/settings-dialog.component.spec.ts    |  1 +
+ .../src/app/accounts/settings-dialog.component.ts |  8 ++++++++
+ apps/desktop/src/locales/en/messages.json         |  3 +++
+ apps/desktop/src/locales/ru/messages.json         |  3 +++
+ .../platform/services/desktop-settings.service.ts | 15 +++++++++++++++
+ .../vault/app/vault-v3/vault-list.component.ts    |  6 ++++++
+ .../src/vault/app/vault-v3/vault.component.html   |  2 +-
+ .../src/vault/app/vault-v3/vault.component.ts     |  5 +++++
+ 9 files changed, 52 insertions(+), 1 deletion(-)
+
+diff --git a/apps/desktop/src/app/accounts/settings-dialog.component.html b/apps/desktop/src/app/accounts/settings-dialog.component.html
+index 0b4a350ed1..ea85f85a35 100644
+--- a/apps/desktop/src/app/accounts/settings-dialog.component.html
++++ b/apps/desktop/src/app/accounts/settings-dialog.component.html
+@@ -281,6 +281,16 @@
+           </bit-label>
+         </bit-form-control>
+ 
++        <bit-form-control>
++          <input
++            type="checkbox"
++            bitCheckbox
++            formControlName="showVaultOwnerColumn"
++            (change)="saveVaultOwnerColumn()"
++          />
++          <bit-label>{{ "showVaultOwnerColumn" | i18n }}</bit-label>
++        </bit-form-control>
++
+         @if (showPasskeyProviderSetting()) {
+           <!-- The negative margin offsets the padding so the icon and text line up with the checkboxes and labels above. An outline, unlike a border, takes no space. -->
+           <div
+diff --git a/apps/desktop/src/app/accounts/settings-dialog.component.spec.ts b/apps/desktop/src/app/accounts/settings-dialog.component.spec.ts
+index 4101055d7d..50d52612b0 100644
+--- a/apps/desktop/src/app/accounts/settings-dialog.component.spec.ts
++++ b/apps/desktop/src/app/accounts/settings-dialog.component.spec.ts
+@@ -215,6 +215,7 @@ describe("SettingsDialogComponent", () => {
+     biometricStateService.promptAutomatically$.mockReturnValue(of(false));
+     autofillSettingsServiceAbstraction.clearClipboardDelay$ = of(null);
+     desktopSettingsService.minimizeOnCopy$ = of(false);
++    desktopSettingsService.showVaultOwnerColumn$ = of(true);
+     desktopSettingsService.runInBackground$ = of(false);
+     desktopSettingsService.openAtLogin$ = of(false);
+     desktopSettingsService.hardwareAcceleration$ = of(false);
+diff --git a/apps/desktop/src/app/accounts/settings-dialog.component.ts b/apps/desktop/src/app/accounts/settings-dialog.component.ts
+index ded93263f4..26bcae6b5f 100644
+--- a/apps/desktop/src/app/accounts/settings-dialog.component.ts
++++ b/apps/desktop/src/app/accounts/settings-dialog.component.ts
+@@ -207,6 +207,7 @@ export class SettingsDialogComponent implements OnInit {
+     enableFavicons: false,
+     showQuickCopyActions: false,
+     // App Settings
++    showVaultOwnerColumn: true,
+     runInBackground: false,
+     openAtLogin: false,
+     enableHardwareAcceleration: true,
+@@ -315,6 +316,7 @@ export class SettingsDialogComponent implements OnInit {
+       showQuickCopyActions: await firstValueFrom(
+         this.vaultCopyButtonsService.showQuickCopyActions$,
+       ),
++      showVaultOwnerColumn: await firstValueFrom(this.desktopSettingsService.showVaultOwnerColumn$),
+       runInBackground: await firstValueFrom(this.desktopSettingsService.runInBackground$),
+       openAtLogin: await firstValueFrom(this.desktopSettingsService.openAtLogin$),
+       enableDuckDuckGoBrowserIntegration: await firstValueFrom(
+@@ -667,6 +669,12 @@ export class SettingsDialogComponent implements OnInit {
+     );
+   }
+ 
++  protected async saveVaultOwnerColumn() {
++    await this.desktopSettingsService.setShowVaultOwnerColumn(
++      this.form.controls.showVaultOwnerColumn.value,
++    );
++  }
++
+   protected async saveRunInBackground() {
+     await this.desktopSettingsService.setRunInBackground(this.form.value.runInBackground);
+   }
+diff --git a/apps/desktop/src/locales/en/messages.json b/apps/desktop/src/locales/en/messages.json
+index 42b085ecfc..2edc7b1a86 100644
+--- a/apps/desktop/src/locales/en/messages.json
++++ b/apps/desktop/src/locales/en/messages.json
+@@ -2236,6 +2236,9 @@
+   "showIconsChangePasswordUrls": {
+     "message": "Show website icons and retrieve change password URLs"
+   },
++  "showVaultOwnerColumn": {
++    "message": "Show the Owner column in the vault"
++  },
+   "showQuickCopyActionsInVault": {
+     "message": "Show quick copy actions in vault"
+   },
+diff --git a/apps/desktop/src/locales/ru/messages.json b/apps/desktop/src/locales/ru/messages.json
+index d9848ece7e..4ab357acbc 100644
+--- a/apps/desktop/src/locales/ru/messages.json
++++ b/apps/desktop/src/locales/ru/messages.json
+@@ -2193,6 +2193,9 @@
+   "showIconsChangePasswordUrls": {
+     "message": "Показывать значки сайтов и извлекать URL изменения пароля"
+   },
++  "showVaultOwnerColumn": {
++    "message": "Показывать столбец «Владелец» в хранилище"
++  },
+   "showQuickCopyActionsInVault": {
+     "message": "Показать быстрые действия копирования в хранилище"
+   },
+diff --git a/apps/desktop/src/platform/services/desktop-settings.service.ts b/apps/desktop/src/platform/services/desktop-settings.service.ts
+index f930620d2f..e7be7244d1 100644
+--- a/apps/desktop/src/platform/services/desktop-settings.service.ts
++++ b/apps/desktop/src/platform/services/desktop-settings.service.ts
+@@ -64,6 +64,12 @@ const MINIMIZE_ON_COPY = new UserKeyDefinition<boolean>(DESKTOP_SETTINGS_DISK, "
+   clearOn: [], // User setting, no need to clear
+ });
+ 
++const SHOW_VAULT_OWNER_COLUMN = new KeyDefinition<boolean>(
++  DESKTOP_SETTINGS_DISK,
++  "showVaultOwnerColumn",
++  { deserializer: (value) => value },
++);
++
+ const MODAL_MODE = new KeyDefinition<ModalModeState>(DESKTOP_SETTINGS_DISK, "modalMode", {
+   deserializer: (b) => b,
+ });
+@@ -134,6 +140,11 @@ export class DesktopSettingsService {
+    */
+   minimizeOnCopy$ = this.minimizeOnCopyState.state$.pipe(map(Boolean));
+ 
++  private readonly vaultOwnerColumnState = this.stateProvider.getGlobal(SHOW_VAULT_OWNER_COLUMN);
++  readonly showVaultOwnerColumn$ = this.vaultOwnerColumnState.state$.pipe(
++    map((value) => value ?? true),
++  );
++
+   private readonly modalModeState = this.stateProvider.getGlobal(MODAL_MODE);
+ 
+   modalMode$ = this.modalModeState.state$;
+@@ -157,6 +168,10 @@ export class DesktopSettingsService {
+     await this.modalModeState.update(() => ({ isModalModeActive: false }));
+   }
+ 
++  async setShowVaultOwnerColumn(value: boolean) {
++    await this.vaultOwnerColumnState.update(() => value);
++  }
++
+   async setHardwareAcceleration(enabled: boolean) {
+     await this.hwState.update(() => enabled);
+   }
+diff --git a/apps/desktop/src/vault/app/vault-v3/vault-list.component.ts b/apps/desktop/src/vault/app/vault-v3/vault-list.component.ts
+index 10b08d8db4..502990f8c3 100644
+--- a/apps/desktop/src/vault/app/vault-v3/vault-list.component.ts
++++ b/apps/desktop/src/vault/app/vault-v3/vault-list.component.ts
+@@ -175,6 +175,12 @@ export class VaultListComponent<C extends CipherViewLike> {
+       this.refreshItems();
+     });
+ 
++    effect(() => {
++      if (!this.showOwner() && this.dataSource.sort.column === "owner") {
++        this.dataSource.sort = { column: "name", direction: "asc", fn: this.sortByName };
++      }
++    });
++
+     // Refresh items when collections or ciphers change
+     effect(() => {
+       this.collections();
+diff --git a/apps/desktop/src/vault/app/vault-v3/vault.component.html b/apps/desktop/src/vault/app/vault-v3/vault.component.html
+index 7b9dabafc0..49020ec4a4 100644
+--- a/apps/desktop/src/vault/app/vault-v3/vault.component.html
++++ b/apps/desktop/src/vault/app/vault-v3/vault.component.html
+@@ -95,7 +95,7 @@
+       [allCollections]="allCollections"
+       [allOrganizations]="allOrganizations"
+       [disabled]="refreshing"
+-      [showOwner]="true"
++      [showOwner]="showVaultOwnerColumn()"
+       [userCanArchive]="userCanArchive$ | async"
+       [enforceOrgDataOwnershipPolicy]="enforceOrgDataOwnershipPolicy$ | async"
+       [placeholderText]="searchPlaceholderText()"
+diff --git a/apps/desktop/src/vault/app/vault-v3/vault.component.ts b/apps/desktop/src/vault/app/vault-v3/vault.component.ts
+index 0adc76ef52..f05699ac54 100644
+--- a/apps/desktop/src/vault/app/vault-v3/vault.component.ts
++++ b/apps/desktop/src/vault/app/vault-v3/vault.component.ts
+@@ -161,6 +161,7 @@ import {
+ 
+ import { DesktopHeaderComponent } from "../../../app/layout/header/desktop-header.component";
+ import { ImportDesktopComponent } from "../../../app/tools/import/import-desktop.component";
++import { DesktopSettingsService } from "../../../platform/services/desktop-settings.service";
+ import { AssignCollectionsDesktopComponent } from "../vault/assign-collections";
+ 
+ import { AssignCollectionsDesktopDialogAdapter } from "./bulk-action-dialogs/assign-collections-desktop-dialog.adapter";
+@@ -309,6 +310,10 @@ export class VaultComponent<C extends CipherViewLike> implements OnInit, OnDestr
+     .getFeatureFlag$(FeatureFlag.VFO1Foundation)
+     .pipe(shareReplay({ refCount: true, bufferSize: 1 }));
+ 
++  protected readonly showVaultOwnerColumn = toSignal(
++    inject(DesktopSettingsService).showVaultOwnerColumn$,
++    { initialValue: true },
++  );
+   protected readonly vfo1Foundation = toSignal(this.vfo1Foundation$, { initialValue: false });
+ 
+   private organizations$: Observable<Organization[]> = this.accountService.activeAccount$.pipe(
