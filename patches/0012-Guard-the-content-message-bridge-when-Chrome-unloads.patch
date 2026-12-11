@@ -1,0 +1,157 @@
+From f80ab8b8451cb57dcc0e3313575503dd1fce066f Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 20:56:12 +0300
+Subject: [PATCH] Guard the content message bridge when Chrome unloads the
+ runtime
+
+---
+ .../content/content-message-handler.spec.ts   | 29 +++++++
+ .../content/content-message-handler.ts        | 77 +++++++++++++++----
+ 2 files changed, 90 insertions(+), 16 deletions(-)
+
+diff --git a/apps/browser/src/autofill/content/content-message-handler.spec.ts b/apps/browser/src/autofill/content/content-message-handler.spec.ts
+index 197a8e9fe8..2eaee8bc2e 100644
+--- a/apps/browser/src/autofill/content/content-message-handler.spec.ts
++++ b/apps/browser/src/autofill/content/content-message-handler.spec.ts
+@@ -178,7 +178,36 @@ describe("ContentMessageHandler", () => {
+     });
+   });
+ 
++  it("does not register listeners when the extension runtime is unavailable", () => {
++    const addEventListenerSpy = jest.spyOn(window, "addEventListener");
++    const runtime = jest.replaceProperty(chrome, "runtime", undefined);
++    try {
++      jest.isolateModules(() => {
++        // eslint-disable-next-line @typescript-eslint/no-require-imports
++        require("./content-message-handler");
++      });
++      expect(addEventListenerSpy).not.toHaveBeenCalled();
++    } finally {
++      runtime.restore();
++      addEventListenerSpy.mockRestore();
++    }
++  });
++
+   describe("extension disconnect action", () => {
++    it("removes the page listener even if Chrome already removed the runtime", () => {
++      const removeEventListenerSpy = jest.spyOn(window, "removeEventListener");
++      const runtime = jest.replaceProperty(chrome, "runtime", undefined);
++      try {
++        expect(() =>
++          portOnDisconnectAddListenerCallback(mock<chrome.runtime.Port>()),
++        ).not.toThrow();
++        expect(removeEventListenerSpy).toHaveBeenCalledWith("message", expect.any(Function));
++      } finally {
++        runtime.restore();
++        removeEventListenerSpy.mockRestore();
++      }
++    });
++
+     it("removes the window message listener and the extension message listener", () => {
+       const removeEventListenerSpy = jest.spyOn(window, "removeEventListener");
+ 
+diff --git a/apps/browser/src/autofill/content/content-message-handler.ts b/apps/browser/src/autofill/content/content-message-handler.ts
+index 9c3768e767..12c884e5d8 100644
+--- a/apps/browser/src/autofill/content/content-message-handler.ts
++++ b/apps/browser/src/autofill/content/content-message-handler.ts
+@@ -31,22 +31,52 @@ const windowMessageHandlers: ContentMessageWindowEventHandlers = {
+  * is registered within a class. This is why these listeners are registered
+  * at the top level of this file.
+  */
+-window.addEventListener("message", handleWindowMessageEvent, false);
+-chrome.runtime.onMessage.addListener(handleExtensionMessage);
+-setupExtensionDisconnectAction(() => {
+-  window.removeEventListener("message", handleWindowMessageEvent);
+-  chrome.runtime.onMessage.removeListener(handleExtensionMessage);
+-});
++const runtime = globalThis.chrome?.runtime;
++if (runtime?.onMessage) {
++  const removeListeners = () => {
++    window.removeEventListener("message", handleWindowMessageEvent);
++    runWhileConnected(() => {
++      globalThis.chrome?.runtime?.onMessage?.removeListener(handleExtensionMessage);
++    });
++  };
++
++  runWhileConnected(() => {
++    runtime.onMessage.addListener(handleExtensionMessage);
++    window.addEventListener("message", handleWindowMessageEvent, false);
++    setupExtensionDisconnectAction(runtime, removeListeners);
++  }, removeListeners);
++}
++
++function isExtensionDisconnected(error: unknown): boolean {
++  return (
++    !globalThis.chrome?.runtime?.onMessage ||
++    (error instanceof Error && error.message === "Extension context invalidated.")
++  );
++}
++
++function runWhileConnected(action: () => void, onDisconnect?: () => void) {
++  try {
++    action();
++  } catch (error) {
++    if (!isExtensionDisconnected(error)) {
++      throw error;
++    }
++    onDisconnect?.();
++  }
++}
+ 
+ /** Posts hasBwInstalled only after background confirms a known vault host. */
+ function handleExtensionInstallCheck(referrer: string) {
+-  chrome.runtime.sendMessage({ command: VaultMessages.checkBwInstalled, referrer }, (response) => {
+-    if (chrome.runtime.lastError) {
+-      return;
+-    }
+-    if (response?.result === true) {
+-      window.postMessage({ command: VaultMessages.HasBwInstalled });
+-    }
++  runWhileConnected(() => {
++    globalThis.chrome?.runtime?.sendMessage(
++      { command: VaultMessages.checkBwInstalled, referrer },
++      (response) => {
++        const currentRuntime = globalThis.chrome?.runtime;
++        if (currentRuntime && !currentRuntime.lastError && response?.result === true) {
++          window.postMessage({ command: VaultMessages.HasBwInstalled });
++        }
++      },
++    );
+   });
+ }
+ 
+@@ -158,7 +188,19 @@ function handleExtensionMessage(message: any) {
+  * @param message - The message to send to the extension runtime
+  */
+ function sendExtensionRuntimeMessage(message: any) {
+-  void chrome.runtime.sendMessage(message);
++  runWhileConnected(() => {
++    void globalThis.chrome?.runtime?.sendMessage(message)?.catch((error: unknown) => {
++      if (
++        !isExtensionDisconnected(error) &&
++        !(
++          error instanceof Error &&
++          error.message === "Could not establish connection. Receiving end does not exist."
++        )
++      ) {
++        console.warn("Could not forward the Bitwarden extension message.", error);
++      }
++    });
++  });
+ }
+ 
+ /**
+@@ -172,8 +214,11 @@ function sendExtensionRuntimeMessage(message: any) {
+  *
+  * @param callback - Callback function to run when the extension disconnects
+  */
+-function setupExtensionDisconnectAction(callback: (port: chrome.runtime.Port) => void) {
+-  const port = chrome.runtime.connect({ name: "autofill-injected-script-port" });
++function setupExtensionDisconnectAction(
++  extensionRuntime: typeof chrome.runtime,
++  callback: (port: chrome.runtime.Port) => void,
++) {
++  const port = extensionRuntime.connect({ name: "autofill-injected-script-port" });
+   const onDisconnectCallback = (disconnectedPort: chrome.runtime.Port) => {
+     callback(disconnectedPort);
+     port.onDisconnect.removeListener(onDisconnectCallback);
