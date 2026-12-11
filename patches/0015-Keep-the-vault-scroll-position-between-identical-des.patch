@@ -1,0 +1,56 @@
+From 809026a009bf083fb59ebbd40d8311b33dbfa3cf Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 21:18:20 +0300
+Subject: [PATCH] Keep the vault scroll position between identical desktop
+ polls
+
+---
+ .../src/vault/desktop/desktop-vault-cipher.service.ts  | 10 ++++++++--
+ .../src/vault/desktop/desktop-vault-popup.service.ts   |  1 +
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/apps/browser/src/vault/desktop/desktop-vault-cipher.service.ts b/apps/browser/src/vault/desktop/desktop-vault-cipher.service.ts
+index ff82875e45..f6b4ec6931 100644
+--- a/apps/browser/src/vault/desktop/desktop-vault-cipher.service.ts
++++ b/apps/browser/src/vault/desktop/desktop-vault-cipher.service.ts
+@@ -1,6 +1,9 @@
+ import {
+   catchError,
++  distinctUntilChanged,
++  EMPTY,
+   exhaustMap,
++  filter,
+   firstValueFrom,
+   from,
+   map,
+@@ -51,13 +54,16 @@ export class DesktopVaultCipherService extends CipherService {
+           ? timer(0, 4000).pipe(
+               exhaustMap(() =>
+                 from(this.desktopVault.list(userId)).pipe(
+-                  map((entries) => entries?.map((entry) => this.listView(entry)) ?? null),
+-                  catchError(() => of(null)),
++                  filter((entries) => entries !== null),
++                  catchError(() => EMPTY),
+                 ),
+               ),
+             )
+           : of(null),
+       ),
++      // Each poll returns new objects. Only a change in the data should reload the popup list.
++      distinctUntilChanged(undefined, (entries) => JSON.stringify(entries)),
++      map((entries) => entries?.map((entry) => this.listView(entry)) ?? null),
+     );
+   }
+ 
+diff --git a/apps/browser/src/vault/desktop/desktop-vault-popup.service.ts b/apps/browser/src/vault/desktop/desktop-vault-popup.service.ts
+index a4f8adf14a..50c1915fca 100644
+--- a/apps/browser/src/vault/desktop/desktop-vault-popup.service.ts
++++ b/apps/browser/src/vault/desktop/desktop-vault-popup.service.ts
+@@ -74,6 +74,7 @@ export class DesktopVaultPopupService {
+           )
+         : of(null),
+     ),
++    distinctUntilChanged(undefined, (state) => JSON.stringify(state)),
+     shareReplay({ bufferSize: 1, refCount: true }),
+   );
+ 
