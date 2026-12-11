@@ -1,0 +1,148 @@
+From 6e6562aaf69a2b40a8a6981eed5f9d34b740aaaf Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 21:32:04 +0300
+Subject: [PATCH] Reuse existing Chrome Passkeys script registrations
+
+---
+ .../fido2/background/fido2.background.spec.ts | 22 ++++++++
+ .../fido2/background/fido2.background.ts      | 51 ++++++++++++-------
+ .../src/platform/browser/browser-api.ts       |  4 ++
+ 3 files changed, 58 insertions(+), 19 deletions(-)
+
+diff --git a/apps/browser/src/autofill/fido2/background/fido2.background.spec.ts b/apps/browser/src/autofill/fido2/background/fido2.background.spec.ts
+index 1ec1cdfdde..12548958be 100644
+--- a/apps/browser/src/autofill/fido2/background/fido2.background.spec.ts
++++ b/apps/browser/src/autofill/fido2/background/fido2.background.spec.ts
+@@ -172,6 +172,7 @@ describe("Fido2Background", () => {
+       fido2Background.init();
+       jest.spyOn(BrowserApi, "registerContentScriptsMv2");
+       jest.spyOn(BrowserApi, "registerContentScriptsMv3");
++      jest.spyOn(BrowserApi, "getRegisteredContentScriptsMv3").mockResolvedValue([]);
+       jest.spyOn(BrowserApi, "unregisterContentScriptsMv3");
+       portMock = createPortSpyMock(Fido2PortName.InjectedScript);
+       triggerRuntimeOnConnectEvent(portMock);
+@@ -272,9 +273,30 @@ describe("Fido2Background", () => {
+         expect(BrowserApi.unregisterContentScriptsMv3).not.toHaveBeenCalled();
+       });
+ 
++      it("registers only missing scripts when Chrome retained a prior registration", async () => {
++        isManifestVersionSpy.mockImplementation((manifestVersion) => manifestVersion === 3);
++        jest
++          .mocked(BrowserApi.getRegisteredContentScriptsMv3)
++          .mockResolvedValue([{ id: Fido2ContentScriptId.PageScript }]);
++
++        enablePasskeysMock$.next(true);
++        await flushPromises();
++
++        expect(BrowserApi.registerContentScriptsMv3).toHaveBeenCalledWith([
++          expect.objectContaining({ id: Fido2ContentScriptId.ContentScript }),
++        ]);
++      });
++
+       it("unregisters the page-script.js and content-script.js content scripts when the enablePasskeys setting is set to `false`", async () => {
+         isManifestVersionSpy.mockImplementation((manifestVersion) => manifestVersion === 3);
+ 
++        jest
++          .mocked(BrowserApi.getRegisteredContentScriptsMv3)
++          .mockResolvedValue([
++            { id: Fido2ContentScriptId.PageScript },
++            { id: Fido2ContentScriptId.ContentScript },
++          ]);
++
+         enablePasskeysMock$.next(false);
+         await flushPromises();
+ 
+diff --git a/apps/browser/src/autofill/fido2/background/fido2.background.ts b/apps/browser/src/autofill/fido2/background/fido2.background.ts
+index 4466a062d7..6cd6c5ba52 100644
+--- a/apps/browser/src/autofill/fido2/background/fido2.background.ts
++++ b/apps/browser/src/autofill/fido2/background/fido2.background.ts
+@@ -36,6 +36,7 @@ import { PermissionsPolicyBackground } from "./permissions-policy/permissions-po
+ import { WebAuthnPermissionsPolicyFeature } from "./permissions-policy/types";
+ 
+ export class Fido2Background implements Fido2BackgroundInterface {
++  private mv3Registration = Promise.resolve();
+   private currentAuthStatus$: Subscription = Subscription.EMPTY;
+   private abortManager = new AbortManager();
+   private fido2ContentScriptPortsSet = new Set<chrome.runtime.Port>();
+@@ -200,7 +201,13 @@ export class Fido2Background implements Fido2BackgroundInterface {
+       return;
+     }
+ 
+-    await this.updateMv3ContentScriptsRegistration();
++    // Account and preference changes can both request registration during startup.
++    this.mv3Registration = this.mv3Registration
++      .then(() => this.updateMv3ContentScriptsRegistration())
++      .catch((error) =>
++        this.logService.error("Failed to update Passkeys script registration", error),
++      );
++    await this.mv3Registration;
+   }
+ 
+   /**
+@@ -228,27 +235,33 @@ export class Fido2Background implements Fido2BackgroundInterface {
+    * scripts based on the enablePasskeys setting for manifest v3.
+    */
+   private async updateMv3ContentScriptsRegistration() {
+-    if (await this.isPasskeySettingEnabled()) {
+-      void BrowserApi.registerContentScriptsMv3([
+-        {
+-          id: Fido2ContentScriptId.PageScript,
+-          js: [Fido2ContentScript.PageScript],
+-          world: "MAIN",
+-          ...this.sharedRegistrationOptions,
+-        },
+-        {
+-          id: Fido2ContentScriptId.ContentScript,
+-          js: [Fido2ContentScript.ContentScript],
+-          ...this.sharedRegistrationOptions,
+-        },
+-      ]);
+-
++    const ids = [Fido2ContentScriptId.PageScript, Fido2ContentScriptId.ContentScript];
++    const registered = await BrowserApi.getRegisteredContentScriptsMv3({ ids });
++    const registeredIds = registered.map((script) => script.id);
++    if (!(await this.isPasskeySettingEnabled())) {
++      if (registeredIds.length) {
++        await BrowserApi.unregisterContentScriptsMv3({ ids: registeredIds });
++      }
+       return;
+     }
+ 
+-    void BrowserApi.unregisterContentScriptsMv3({
+-      ids: [Fido2ContentScriptId.PageScript, Fido2ContentScriptId.ContentScript],
+-    });
++    const scripts: chrome.scripting.RegisteredContentScript[] = [
++      {
++        id: Fido2ContentScriptId.PageScript,
++        js: [Fido2ContentScript.PageScript],
++        world: "MAIN",
++        ...this.sharedRegistrationOptions,
++      },
++      {
++        id: Fido2ContentScriptId.ContentScript,
++        js: [Fido2ContentScript.ContentScript],
++        ...this.sharedRegistrationOptions,
++      },
++    ];
++    const missing = scripts.filter(({ id }) => !registeredIds.includes(id));
++    if (missing.length) {
++      await BrowserApi.registerContentScriptsMv3(missing);
++    }
+   }
+ 
+   /**
+diff --git a/apps/browser/src/platform/browser/browser-api.ts b/apps/browser/src/platform/browser/browser-api.ts
+index 1a8c0a7378..49473dbaae 100644
+--- a/apps/browser/src/platform/browser/browser-api.ts
++++ b/apps/browser/src/platform/browser/browser-api.ts
+@@ -1119,6 +1119,10 @@ export class BrowserApi {
+     await chrome.scripting.registerContentScripts(scripts);
+   }
+ 
++  static getRegisteredContentScriptsMv3(filter: chrome.scripting.ContentScriptFilter) {
++    return chrome.scripting.getRegisteredContentScripts(filter);
++  }
++
+   /**
+    * Handles unregistering of static content scripts within manifest v3.
+    *
