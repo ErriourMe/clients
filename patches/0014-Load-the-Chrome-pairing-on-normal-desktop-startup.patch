@@ -1,0 +1,171 @@
+From b468aab8e8bfadf5b0f94013215c2be7423004c7 Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 21:09:49 +0300
+Subject: [PATCH] Load the Chrome pairing on normal desktop startup
+
+---
+ .../src/main/native-messaging.main.spec.ts    |  8 +-
+ .../desktop/src/main/native-messaging.main.ts | 85 ++++++++++++++++++-
+ 2 files changed, 82 insertions(+), 11 deletions(-)
+
+diff --git a/apps/desktop/src/main/native-messaging.main.spec.ts b/apps/desktop/src/main/native-messaging.main.spec.ts
+index caa0933977..7c616ed998 100644
+--- a/apps/desktop/src/main/native-messaging.main.spec.ts
++++ b/apps/desktop/src/main/native-messaging.main.spec.ts
+@@ -128,21 +128,15 @@ describe("NativeMessagingMain", () => {
+     const token = "b".repeat(64);
+     const request = { action: "search", url: "https://example.test/", query: "" };
+     const send = jest.fn();
+-    const originalEnv = process.env;
+     const originalPlatform = process.platform;
+ 
+     beforeEach(() => {
+       Object.defineProperty(windowMain, "win", { value: { webContents: { send } } });
+       Object.defineProperty(process, "platform", { value: "linux" });
+-      process.env = {
+-        ...originalEnv,
+-        ERRIOURWARDEN_CHROME_EXTENSION_ID: extensionId,
+-        ERRIOURWARDEN_CHROME_TOKEN: token,
+-      };
++      sut["companionPairing"] = { extensionId, token };
+     });
+ 
+     afterEach(() => {
+-      process.env = originalEnv;
+       Object.defineProperty(process, "platform", { value: originalPlatform });
+     });
+ 
+diff --git a/apps/desktop/src/main/native-messaging.main.ts b/apps/desktop/src/main/native-messaging.main.ts
+index 2f5821215a..245f6d4814 100644
+--- a/apps/desktop/src/main/native-messaging.main.ts
++++ b/apps/desktop/src/main/native-messaging.main.ts
+@@ -1,7 +1,7 @@
+ // FIXME: Update this file to be type safe and remove this and next line
+ // @ts-strict-ignore
+ import { randomUUID, timingSafeEqual } from "crypto";
+-import { existsSync, promises as fs } from "fs";
++import { constants, existsSync, promises as fs } from "fs";
+ import { homedir, userInfo } from "os";
+ import * as path from "path";
+ 
+@@ -31,6 +31,7 @@ export class NativeMessagingMain {
+   /** Connected clients by id, with the type each announced; `Unknown` until it announces. */
+   private clients = new Map<number, DesktopIpcPeerClientType>();
+ 
++  private companionPairing: { extensionId: string; token: string } | undefined;
+   private readonly companionClients = new Set<number>();
+   private readonly companionRequests = new Map<number, string>();
+ 
+@@ -111,6 +112,14 @@ export class NativeMessagingMain {
+     }
+     this.companionClients.clear();
+     this.companionRequests.clear();
++    this.companionPairing = await this.readCompanionPairing();
++    if (this.companionPairing) {
++      try {
++        await this.registerCompanionHost(this.companionPairing.extensionId);
++      } catch (error) {
++        this.logService.error("Could not register the ErriourWarden browser connection", error);
++      }
++    }
+     this.logService.info("Starting native messaging server");
+     this.ipcServer = await ipc.NativeIpcServer.listen("bw", (error, msg) => {
+       switch (msg.kind) {
+@@ -118,7 +127,7 @@ export class NativeMessagingMain {
+           const announcement = parseAnnouncement(msg.message);
+           const clientType = announcement?.clientType ?? DesktopIpcPeerClientType.Unknown;
+           this.clients.set(msg.clientId, clientType);
+-          const extensionId = process.env.ERRIOURWARDEN_CHROME_EXTENSION_ID;
++          const extensionId = this.companionPairing?.extensionId;
+           if (
+             process.platform === "linux" &&
+             extensionId &&
+@@ -186,6 +195,75 @@ export class NativeMessagingMain {
+     });
+   }
+ 
++  private async readCompanionPairing() {
++    if (process.platform !== "linux") {
++      return undefined;
++    }
++
++    try {
++      const file = await fs.open(
++        path.join(this.userPath, "erriourwarden-chrome.json"),
++        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
++      );
++      try {
++        const stat = await file.stat();
++        if (
++          !stat.isFile() ||
++          stat.uid !== process.getuid() ||
++          stat.mode & 0o077 ||
++          stat.size > 512
++        ) {
++          this.logService.warning("Ignoring an unsafe ErriourWarden browser pairing file");
++          return undefined;
++        }
++        const { extensionId, token } = JSON.parse(await file.readFile("utf8"));
++        if (
++          typeof extensionId === "string" &&
++          /^[a-p]{32}$/.test(extensionId) &&
++          typeof token === "string" &&
++          /^[0-9a-f]{64}$/.test(token)
++        ) {
++          return { extensionId, token };
++        }
++      } finally {
++        await file.close();
++      }
++    } catch (error) {
++      if (error?.code !== "ENOENT") {
++        this.logService.warning("Could not read the ErriourWarden browser pairing file");
++      }
++    }
++    return undefined;
++  }
++
++  private async registerCompanionHost(extensionId: string) {
++    const binary = this.binaryPath();
++    if (!existsSync(binary)) {
++      throw new Error("Native messaging proxy is missing");
++    }
++
++    const debugDirectory = this.debugChromeProfileDir();
++    const configDirectory = process.env.XDG_CONFIG_HOME || path.join(this.homedir(), ".config");
++    const browserDirectories = debugDirectory
++      ? [debugDirectory]
++      : ["google-chrome", "net.imput.helium", "chromium"]
++          .map((browser) => path.join(configDirectory, browser))
++          .filter((directory) => existsSync(directory));
++
++    for (const browserDirectory of browserDirectories) {
++      const manifestDirectory = path.join(browserDirectory, "NativeMessagingHosts");
++      await fs.mkdir(manifestDirectory, { recursive: true });
++      const name = "local.erriourwarden.chrome";
++      await this.writeManifest(path.join(manifestDirectory, `${name}.json`), {
++        name,
++        description: "ErriourWarden desktop vault",
++        path: binary,
++        type: "stdio",
++        allowed_origins: [`chrome-extension://${extensionId}/`],
++      });
++    }
++  }
++
+   private sendCompanionReply(clientId: number, response: ChromeCompanionResponse) {
+     this.ipcServer?.sendTo(
+       clientId,
+@@ -197,11 +275,10 @@ export class NativeMessagingMain {
+     clientId: number,
+     message: { token?: unknown; request?: unknown },
+   ) {
+-    const expectedToken = process.env.ERRIOURWARDEN_CHROME_TOKEN;
++    const expectedToken = this.companionPairing?.token;
+     if (
+       !this.companionClients.has(clientId) ||
+       !expectedToken ||
+-      !/^[0-9a-f]{64}$/.test(expectedToken) ||
+       typeof message.token !== "string" ||
+       !/^[0-9a-f]{64}$/.test(message.token) ||
+       !timingSafeEqual(Buffer.from(message.token, "hex"), Buffer.from(expectedToken, "hex"))
