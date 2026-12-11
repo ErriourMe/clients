@@ -1,0 +1,244 @@
+From e28891d6b011011d8d0281a11bc0d028d5642056 Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 21:41:07 +0300
+Subject: [PATCH] Handle vault lock renderer restart and missing Passkeys
+ server config
+
+---
+ .../browser/src/background/main.background.ts | 10 +++++
+ apps/desktop/src/main/window.main.spec.ts     | 45 +++++++++++++++++--
+ apps/desktop/src/main/window.main.ts          | 21 ++++++---
+ .../fido2/fido2-client.service.spec.ts        | 20 +++++++++
+ .../services/fido2/fido2-client.service.ts    |  5 ++-
+ 5 files changed, 89 insertions(+), 12 deletions(-)
+
+diff --git a/apps/browser/src/background/main.background.ts b/apps/browser/src/background/main.background.ts
+index a199ebc3a4..29cfff86e3 100644
+--- a/apps/browser/src/background/main.background.ts
++++ b/apps/browser/src/background/main.background.ts
+@@ -1603,6 +1603,16 @@ export default class MainBackground {
+       this.taskSchedulerService,
+       this.fido2ActiveRequestManager,
+       this.logService,
++      desktopVault
++        ? () =>
++            firstValueFrom(
++              desktopVault.activeStructure$.pipe(
++                map((profile) => profile?.environment?.urls.webVault),
++                filter((url) => Boolean(url)),
++                timeout({ first: 2500, with: () => of(undefined) }),
++              ),
++            )
++        : undefined,
+     );
+ 
+     this.systemService = new SystemService(
+diff --git a/apps/desktop/src/main/window.main.spec.ts b/apps/desktop/src/main/window.main.spec.ts
+index 44d3522179..4193fe4333 100644
+--- a/apps/desktop/src/main/window.main.spec.ts
++++ b/apps/desktop/src/main/window.main.spec.ts
+@@ -154,8 +154,11 @@ describe("WindowMain", () => {
+       createWindow = jest.spyOn(sut, "createWindow").mockResolvedValue(undefined);
+     });
+ 
++    const reloadTestPlatform = process.platform;
++
+     afterEach(() => {
+       jest.restoreAllMocks();
++      Object.defineProperty(process, "platform", { value: reloadTestPlatform });
+       delete (global as any).BIT_ENVIRONMENT;
+       delete (global as any).setImmediate;
+     });
+@@ -271,7 +274,34 @@ describe("WindowMain", () => {
+       });
+     });
+ 
++    it("terminates the Linux renderer without generating a crash", async () => {
++      Object.defineProperty(process, "platform", { value: "linux" });
++      const reloadProcess = await setUpReload();
++      const rendererPid = process.pid + 1;
++      const webContents = Object.assign(new EventEmitter(), {
++        getOSProcessId: () => rendererPid,
++        forcefullyCrashRenderer: jest.fn(),
++        reloadIgnoringCache: jest.fn(),
++      });
++      const kill = jest.spyOn(process, "kill").mockImplementation(() => {
++        webContents.emit("render-process-gone");
++        return true;
++      });
++      sut.win = {
++        webContents,
++        setBackgroundColor: jest.fn(),
++        isDestroyed: () => false,
++      } as any;
++
++      await reloadProcess();
++
++      expect(kill).toHaveBeenCalledWith(rendererPid, "SIGKILL");
++      expect(webContents.forcefullyCrashRenderer).not.toHaveBeenCalled();
++      expect(webContents.reloadIgnoringCache).toHaveBeenCalledTimes(1);
++    });
++
+     it("leaves no crash listeners behind after a reload", async () => {
++      Object.defineProperty(process, "platform", { value: "win32" });
+       const reloadProcess = await setUpReload();
+       const webContents = Object.assign(new EventEmitter(), {
+         forcefullyCrashRenderer: jest.fn(() => webContents.emit("render-process-gone")),
+@@ -293,6 +323,7 @@ describe("WindowMain", () => {
+     });
+ 
+     it("finishes a reload when the window is destroyed during the renderer crash", async () => {
++      Object.defineProperty(process, "platform", { value: "win32" });
+       const reloadProcess = await setUpReload();
+       let destroyed = false;
+       const webContents = Object.assign(new EventEmitter(), {
+@@ -495,14 +526,20 @@ describe("isConfinedSnap", () => {
+   // Spied rather than module-mocked: this spec's import graph reaches the SDK, which reads its
+   // WASM binary through fs at import time, so `jest.mock("fs")` breaks the whole suite.
+   let readFileSync: jest.SpyInstance;
++  const originalReadFileSync = fs.readFileSync;
+ 
+   const setCgroup = (contents: string) => {
+-    readFileSync.mockReturnValue(contents);
++    readFileSync.mockImplementation((...args: Parameters<typeof fs.readFileSync>) =>
++      args[0] === "/proc/self/cgroup" ? contents : originalReadFileSync(...args),
++    );
+   };
+ 
+   const setCgroupUnreadable = () => {
+-    readFileSync.mockImplementation(() => {
+-      throw new Error("ENOENT: no such file or directory, open '/proc/self/cgroup'");
++    readFileSync.mockImplementation((...args: Parameters<typeof fs.readFileSync>) => {
++      if (args[0] === "/proc/self/cgroup") {
++        throw new Error("ENOENT: no such file or directory, open '/proc/self/cgroup'");
++      }
++      return originalReadFileSync(...args);
+     });
+   };
+ 
+@@ -575,7 +612,7 @@ describe("isConfinedSnap", () => {
+   it("does not read the cgroup when execPath already rules out a snap", () => {
+     setExecPath("/opt/Bitwarden/bitwarden");
+     isConfinedSnap();
+-    expect(readFileSync).not.toHaveBeenCalled();
++    expect(readFileSync.mock.calls.some(([file]) => file === "/proc/self/cgroup")).toBe(false);
+   });
+ 
+   it("returns false when the cgroup does not name a bitwarden snap", () => {
+diff --git a/apps/desktop/src/main/window.main.ts b/apps/desktop/src/main/window.main.ts
+index 40b57570fa..794aab1b2d 100644
+--- a/apps/desktop/src/main/window.main.ts
++++ b/apps/desktop/src/main/window.main.ts
+@@ -237,8 +237,7 @@ export class WindowMain {
+       }
+     });
+ 
+-    // Perform a hard reload of the render process by crashing it. This is suboptimal but ensures that all memory gets
+-    // cleared, as the process itself will be completely garbage collected.
++    // Restart the renderer so its in-memory vault data is discarded.
+     ipcMain.on("reload-process", async () => {
+       // LockService can fire reload-process concurrently for each user account.
+       // Skip duplicates so we don't race the crash + reload sequence with itself.
+@@ -262,13 +261,23 @@ export class WindowMain {
+               once(win.webContents, "render-process-gone", { signal: crashWait.signal }),
+               once(win.webContents, "destroyed", { signal: crashWait.signal }),
+             ]);
+-            win.webContents.forcefullyCrashRenderer();
+-
+-            // Ensure we abort the listeners that didn't fire to avoid leaving them hanging.
+             try {
+-              await crashEvent;
++              if (isLinux()) {
++                const rendererPid = win.webContents.getOSProcessId();
++                if (rendererPid > 0 && rendererPid !== process.pid) {
++                  // SIGKILL discards the renderer without triggering Linux crash reporters.
++                  process.kill(rendererPid, "SIGKILL");
++                  await crashEvent;
++                }
++              } else {
++                win.webContents.forcefullyCrashRenderer();
++                await crashEvent;
++              }
++            } catch (error) {
++              this.logService.warning("Could not terminate the renderer before reloading", error);
+             } finally {
+               crashWait.abort();
++              await crashEvent.catch((): void => {});
+             }
+ 
+             // Workaround for electron/electron#48661: yielding one event-loop tick
+diff --git a/libs/common/src/platform/services/fido2/fido2-client.service.spec.ts b/libs/common/src/platform/services/fido2/fido2-client.service.spec.ts
+index ad3e118fea..dde14880f5 100644
+--- a/libs/common/src/platform/services/fido2/fido2-client.service.spec.ts
++++ b/libs/common/src/platform/services/fido2/fido2-client.service.spec.ts
+@@ -48,6 +48,7 @@ describe("FidoAuthenticatorService", () => {
+   let activeRequest!: MockProxy<ActiveRequest>;
+   let requestManager!: MockProxy<Fido2ActiveRequestManager>;
+   let client!: Fido2ClientService<ParentWindowReference>;
++  let getFallbackVaultUrl: jest.Mock<Promise<string | undefined>>;
+   let windowReference!: ParentWindowReference;
+   let isValidRpId!: jest.SpyInstance;
+ 
+@@ -73,6 +74,7 @@ describe("FidoAuthenticatorService", () => {
+ 
+     configService.getFeatureFlag$.mockReturnValue(of(false));
+ 
++    getFallbackVaultUrl = jest.fn().mockResolvedValue(undefined);
+     client = new Fido2ClientService(
+       authenticator,
+       configService,
+@@ -81,6 +83,8 @@ describe("FidoAuthenticatorService", () => {
+       domainSettingsService,
+       taskSchedulerService,
+       requestManager,
++      undefined,
++      getFallbackVaultUrl,
+     );
+     configService.serverConfig$ = of({ environment: { vault: VaultUrl } } as any);
+     vaultSettingsService.enablePasskeys$ = of(true);
+@@ -769,6 +773,22 @@ describe("FidoAuthenticatorService", () => {
+     const hostname = "sub.example.com";
+     const origin = "https://sub.example.com";
+ 
++    it("uses the desktop vault URL while server config is unavailable", async () => {
++      configService.serverConfig$ = of(null);
++      getFallbackVaultUrl.mockResolvedValue(`${VaultUrl}/`);
++
++      await expect(client.isFido2FeatureEnabled(hostname, origin)).resolves.toBe(true);
++      await expect(client.isFido2FeatureEnabled("vault.bitwarden.com", VaultUrl)).resolves.toBe(
++        false,
++      );
++    });
++
++    it("returns false when neither the server config nor the desktop vault URL is ready", async () => {
++      configService.serverConfig$ = of(null);
++
++      await expect(client.isFido2FeatureEnabled(hostname, origin)).resolves.toBe(false);
++    });
++
+     it("returns false when the hostname exactly matches a `blockedInteractionsUris` entry", async () => {
+       domainSettingsService.blockedInteractionsUris$ = of({ "sub.example.com": null });
+ 
+diff --git a/libs/common/src/platform/services/fido2/fido2-client.service.ts b/libs/common/src/platform/services/fido2/fido2-client.service.ts
+index 886f233464..26d066a9b2 100644
+--- a/libs/common/src/platform/services/fido2/fido2-client.service.ts
++++ b/libs/common/src/platform/services/fido2/fido2-client.service.ts
+@@ -75,6 +75,7 @@ export class Fido2ClientService<
+     private taskSchedulerService: TaskSchedulerService,
+     private requestManager: Fido2ActiveRequestManager,
+     private logService?: LogService,
++    private getFallbackVaultUrl?: () => Promise<string | undefined>,
+   ) {
+     this.taskSchedulerService.registerTaskHandler(ScheduledTaskNames.fido2ClientAbortTimeout, () =>
+       this.timeoutAbortController?.abort(),
+@@ -104,8 +105,8 @@ export class Fido2ClientService<
+     }
+ 
+     const serverConfig = await firstValueFrom(this.configService.serverConfig$);
+-    const isOriginEqualBitwardenVault = origin === serverConfig.environment?.vault;
+-    if (isOriginEqualBitwardenVault) {
++    const vaultUrl = serverConfig?.environment?.vault ?? (await this.getFallbackVaultUrl?.());
++    if ((!serverConfig && !vaultUrl) || (vaultUrl && URL.parse(vaultUrl)?.origin === origin)) {
+       return false;
+     }
+ 
