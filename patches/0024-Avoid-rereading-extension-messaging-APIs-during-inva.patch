@@ -1,0 +1,114 @@
+From 4f79f49d49a729a69f6070742286605e4a254d1c Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 22:02:52 +0300
+Subject: [PATCH] Avoid rereading extension messaging APIs during invalidation
+
+---
+ apps/browser/src/autofill/utils/index.spec.ts | 51 +++++++++++++++++++
+ apps/browser/src/autofill/utils/index.ts      | 26 +++++++---
+ 2 files changed, 71 insertions(+), 6 deletions(-)
+
+diff --git a/apps/browser/src/autofill/utils/index.spec.ts b/apps/browser/src/autofill/utils/index.spec.ts
+index 0ab54e3001..6521e450e5 100644
+--- a/apps/browser/src/autofill/utils/index.spec.ts
++++ b/apps/browser/src/autofill/utils/index.spec.ts
+@@ -125,6 +125,57 @@ describe("sendExtensionMessage", () => {
+     }
+   });
+ 
++  it("keeps the send function and its receiver if Chrome changes the API during the call", async () => {
++    const runtime = {
++      ...chrome.runtime,
++      get sendMessage() {
++        Object.defineProperty(this, "sendMessage", { value: undefined });
++        return function (
++          this: typeof chrome.runtime,
++          _message: unknown,
++          respond: (value: string) => void,
++        ) {
++          expect(this).toBe(runtime);
++          respond("delivered");
++        };
++      },
++    };
++    const installed = jest.replaceProperty(
++      chrome,
++      "runtime",
++      runtime as unknown as typeof chrome.runtime,
++    );
++    try {
++      await expect(sendExtensionMessage("bgCollectPageDetails")).resolves.toBe("delivered");
++    } finally {
++      installed.restore();
++    }
++  });
++
++  it("catches invalidation reported later by Chrome's response callback", async () => {
++    const chromeRuntime = {
++      ...chrome.runtime,
++      sendMessage: (_message: unknown, respond: (value: string) => void) => {
++        queueMicrotask(() => respond("stale"));
++      },
++    };
++    Object.defineProperty(chromeRuntime, "lastError", {
++      get() {
++        throw new Error("Extension context invalidated.");
++      },
++    });
++    const runtime = jest.replaceProperty(
++      chrome,
++      "runtime",
++      chromeRuntime as unknown as typeof chrome.runtime,
++    );
++    try {
++      await expect(sendExtensionMessage("bgCollectPageDetails")).resolves.toBeNull();
++    } finally {
++      runtime.restore();
++    }
++  });
++
+   it("propagates unexpected message errors", async () => {
+     const error = new Error("Unexpected send failure");
+     jest.spyOn(chrome.runtime, "sendMessage").mockImplementationOnce(() => {
+diff --git a/apps/browser/src/autofill/utils/index.ts b/apps/browser/src/autofill/utils/index.ts
+index 040b032af8..3f467ac12f 100644
+--- a/apps/browser/src/autofill/utils/index.ts
++++ b/apps/browser/src/autofill/utils/index.ts
+@@ -132,17 +132,31 @@ export async function sendExtensionMessage(
+     if (desktopChrome && !runtime?.id) {
+       return null;
+     }
+-    if (!desktopChrome && typeof browser !== "undefined" && browser.runtime?.sendMessage) {
+-      return await browser.runtime.sendMessage(message);
++    if (!desktopChrome && typeof browser !== "undefined") {
++      const browserRuntime = browser.runtime;
++      const send = browserRuntime?.sendMessage;
++      if (typeof send === "function") {
++        return await Reflect.apply(send, browserRuntime, [message]);
++      }
+     }
+-    if (!runtime?.sendMessage) {
++
++    // Chrome can invalidate the context between two reads of an extension API property.
++    const send = runtime?.sendMessage;
++    if (typeof send !== "function") {
+       return null;
+     }
+ 
+     return await new Promise((resolve, reject) => {
+-      const result = runtime.sendMessage(message, (response) => {
+-        resolve(globalThis.chrome?.runtime?.lastError ? null : response);
+-      });
++      const result = Reflect.apply(send, runtime, [
++        message,
++        (response: unknown) => {
++          try {
++            resolve(runtime.lastError || (desktopChrome && !runtime.id) ? null : response);
++          } catch (error) {
++            reject(error);
++          }
++        },
++      ]);
+       // Some Chromium builds also return a promise while using a callback.
+       void Promise.resolve(result).catch(reject);
+     });
