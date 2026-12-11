@@ -1,0 +1,49 @@
+From 31453049282decf90f9b88b622a181a0607b9b73 Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 21:53:47 +0300
+Subject: [PATCH] Recognize Chrome invalidation errors from another JavaScript
+ realm
+
+---
+ apps/browser/src/autofill/utils/index.spec.ts | 8 ++++++++
+ apps/browser/src/autofill/utils/index.ts      | 8 +++++++-
+ 2 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/apps/browser/src/autofill/utils/index.spec.ts b/apps/browser/src/autofill/utils/index.spec.ts
+index 3b6f925d58..6a53672797 100644
+--- a/apps/browser/src/autofill/utils/index.spec.ts
++++ b/apps/browser/src/autofill/utils/index.spec.ts
+@@ -88,6 +88,14 @@ describe("sendExtensionMessage", () => {
+     await expect(sendExtensionMessage("bgCollectPageDetails")).resolves.toBeNull();
+   });
+ 
++  it("handles context invalidation reported without the local Error prototype", async () => {
++    jest
++      .spyOn(chrome.runtime, "sendMessage")
++      .mockImplementationOnce(() => Promise.reject({ message: "Extension context invalidated." }));
++
++    await expect(sendExtensionMessage("bgCollectPageDetails")).resolves.toBeNull();
++  });
++
+   it("propagates unexpected message errors", async () => {
+     const error = new Error("Unexpected send failure");
+     jest.spyOn(chrome.runtime, "sendMessage").mockImplementationOnce(() => {
+diff --git a/apps/browser/src/autofill/utils/index.ts b/apps/browser/src/autofill/utils/index.ts
+index a857cbadae..37caaf5500 100644
+--- a/apps/browser/src/autofill/utils/index.ts
++++ b/apps/browser/src/autofill/utils/index.ts
+@@ -143,7 +143,13 @@ export async function sendExtensionMessage(
+       void Promise.resolve(result).catch(reject);
+     });
+   } catch (error) {
+-    if (error instanceof Error && error.message === "Extension context invalidated.") {
++    if (
++      error === "Extension context invalidated." ||
++      (typeof error === "object" &&
++        error !== null &&
++        "message" in error &&
++        error.message === "Extension context invalidated.")
++    ) {
+       return null;
+     }
+     throw error;
