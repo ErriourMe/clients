@@ -1,0 +1,85 @@
+From aa4ccbb1163a10199e947f89ecdd22929d3b79c5 Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 20:47:24 +0300
+Subject: [PATCH] Retry autofill bootstrap while the Chrome service worker
+ starts
+
+---
+ .../trigger-autofill-script-injection.spec.ts | 20 +++++++++++++++
+ .../trigger-autofill-script-injection.ts      | 25 ++++++++++++++++---
+ .../src/background/runtime.background.ts      |  1 +
+ 3 files changed, 43 insertions(+), 3 deletions(-)
+
+diff --git a/apps/browser/src/autofill/content/trigger-autofill-script-injection.spec.ts b/apps/browser/src/autofill/content/trigger-autofill-script-injection.spec.ts
+index 317f63e756..1f98b5199a 100644
+--- a/apps/browser/src/autofill/content/trigger-autofill-script-injection.spec.ts
++++ b/apps/browser/src/autofill/content/trigger-autofill-script-injection.spec.ts
+@@ -5,6 +5,26 @@ describe("TriggerAutofillScriptInjection", () => {
+   });
+ 
+   describe("init", () => {
++    it("retries when the service worker has not registered its listener yet", async () => {
++      jest.useFakeTimers();
++      try {
++        jest
++          .mocked(chrome.runtime.sendMessage)
++          .mockRejectedValueOnce(
++            new Error("Could not establish connection. Receiving end does not exist."),
++          )
++          .mockResolvedValueOnce(undefined);
++
++        // eslint-disable-next-line @typescript-eslint/no-require-imports
++        require("../content/trigger-autofill-script-injection");
++
++        await jest.advanceTimersByTimeAsync(100);
++        expect(chrome.runtime.sendMessage).toHaveBeenCalledTimes(2);
++      } finally {
++        jest.useRealTimers();
++      }
++    });
++
+     it("sends a message to the extension background", () => {
+       // FIXME: Remove when updating file. Eslint update
+       // eslint-disable-next-line @typescript-eslint/no-require-imports
+diff --git a/apps/browser/src/autofill/content/trigger-autofill-script-injection.ts b/apps/browser/src/autofill/content/trigger-autofill-script-injection.ts
+index 9db691c135..fbc92c3ffb 100644
+--- a/apps/browser/src/autofill/content/trigger-autofill-script-injection.ts
++++ b/apps/browser/src/autofill/content/trigger-autofill-script-injection.ts
+@@ -1,3 +1,22 @@
+-(function () {
+-  void chrome.runtime.sendMessage({ command: "triggerAutofillScriptInjection" });
+-})();
++const receiverUnavailable = "Could not establish connection. Receiving end does not exist.";
++
++// The document can start before the extension's service worker registers its receiver.
++async function requestAutofillScripts() {
++  const request = { command: "triggerAutofillScriptInjection" };
++  for (const delay of [100, 250, 500, 1000, 2000, 0]) {
++    try {
++      await chrome.runtime.sendMessage(request);
++      return;
++    } catch (error) {
++      if (!(error instanceof Error) || error.message !== receiverUnavailable) {
++        console.warn("Could not request Bitwarden autofill scripts.", error);
++        return;
++      }
++      if (delay > 0) {
++        await new Promise<void>((resolve) => setTimeout(resolve, delay));
++      }
++    }
++  }
++}
++
++void requestAutofillScripts();
+diff --git a/apps/browser/src/background/runtime.background.ts b/apps/browser/src/background/runtime.background.ts
+index 56874bae9c..77fe399c7d 100644
+--- a/apps/browser/src/background/runtime.background.ts
++++ b/apps/browser/src/background/runtime.background.ts
+@@ -132,6 +132,7 @@ export default class RuntimeBackground {
+         "collectPageDetailsForPopup",
+         "fillCipherForPopup",
+         "getBitwardenAutofillAttributeSettings",
++        "triggerAutofillScriptInjection",
+         VaultMessages.checkBwInstalled,
+         GET_CIPHER_LIST_VIEWS,
+       ];
