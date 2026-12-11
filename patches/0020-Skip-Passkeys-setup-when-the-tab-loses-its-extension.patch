@@ -1,0 +1,73 @@
+From 35c3037e4c19bb6b9351b02f4366a921638e88f0 Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 21:48:47 +0300
+Subject: [PATCH] Skip Passkeys setup when the tab loses its extension context
+
+---
+ .../content/fido2-content-script.spec.ts      | 23 +++++++++++++++++++
+ .../fido2/content/fido2-content-script.ts     | 18 +++++++++++++--
+ 2 files changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/apps/browser/src/autofill/fido2/content/fido2-content-script.spec.ts b/apps/browser/src/autofill/fido2/content/fido2-content-script.spec.ts
+index 70283fcd6a..3da8b27676 100644
+--- a/apps/browser/src/autofill/fido2/content/fido2-content-script.spec.ts
++++ b/apps/browser/src/autofill/fido2/content/fido2-content-script.spec.ts
+@@ -403,4 +403,27 @@ describe("Fido2 Content Script", () => {
+       );
+     });
+   });
++
++  it("skips setup when Chrome has removed the extension runtime", () => {
++    const calls = messengerForDOMCommunicationSpy.mock.calls.length;
++    const runtime = jest.replaceProperty(chrome, "runtime", undefined);
++    try {
++      // eslint-disable-next-line @typescript-eslint/no-require-imports
++      require("./fido2-content-script");
++      expect(messengerForDOMCommunicationSpy).toHaveBeenCalledTimes(calls);
++    } finally {
++      runtime.restore();
++    }
++  });
++
++  it("skips setup when the extension context is invalidated during connect", () => {
++    const calls = messengerForDOMCommunicationSpy.mock.calls.length;
++    jest.mocked(chrome.runtime.connect).mockImplementationOnce(() => {
++      throw new Error("Extension context invalidated.");
++    });
++
++    // eslint-disable-next-line @typescript-eslint/no-require-imports
++    require("./fido2-content-script");
++    expect(messengerForDOMCommunicationSpy).toHaveBeenCalledTimes(calls);
++  });
+ });
+diff --git a/apps/browser/src/autofill/fido2/content/fido2-content-script.ts b/apps/browser/src/autofill/fido2/content/fido2-content-script.ts
+index a8b162f0aa..8cd6150d3c 100644
+--- a/apps/browser/src/autofill/fido2/content/fido2-content-script.ts
++++ b/apps/browser/src/autofill/fido2/content/fido2-content-script.ts
+@@ -30,10 +30,24 @@ import { MessageWithMetadata, Messenger } from "./messaging/messenger";
+     return;
+   }
+ 
+-  // Initialization logic, set up the messenger and connect a port to the background script.
++  const runtime = globalContext.chrome?.runtime;
++  if (!runtime?.connect) {
++    return;
++  }
++
++  let port: chrome.runtime.Port;
++  try {
++    port = runtime.connect({ name: Fido2PortName.InjectedScript });
++  } catch (error) {
++    if (error instanceof Error && error.message === "Extension context invalidated.") {
++      return;
++    }
++    throw error;
++  }
++
++  // Install the page listener only after the extension port has been opened.
+   const messenger = Messenger.forDOMCommunication(globalContext.window);
+   messenger.handler = handleFido2Message;
+-  const port = chrome.runtime.connect({ name: Fido2PortName.InjectedScript });
+   port.onDisconnect.addListener(handlePortOnDisconnect);
+ 
+   // Report this frame's iframe `allow=` attributes to the background so the
